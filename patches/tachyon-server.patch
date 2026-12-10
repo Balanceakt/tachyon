@@ -37,12 +37,432 @@ index 000000000..60f72ddb8
 +    private Tachyon() {
 +    }
 +}
+diff --git a/src/main/java/dev/tachyon/console/LivePanel.java b/src/main/java/dev/tachyon/console/LivePanel.java
+new file mode 100644
+index 000000000..0cf2afbc5
+--- /dev/null
++++ b/src/main/java/dev/tachyon/console/LivePanel.java
+@@ -0,0 +1,414 @@
++package dev.tachyon.console;
++
++import static dev.tachyon.console.Tui.CYAN;
++import static dev.tachyon.console.Tui.DARK;
++import static dev.tachyon.console.Tui.GOOD;
++import static dev.tachyon.console.Tui.MUTED;
++import static dev.tachyon.console.Tui.PINK;
++import static dev.tachyon.console.Tui.PURPLE;
++import static dev.tachyon.console.Tui.TEXT;
++import static dev.tachyon.console.Tui.TITLE;
++import static dev.tachyon.console.Tui.VALUE;
++import static dev.tachyon.console.Tui.WARN;
++import static dev.tachyon.console.Tui.BAD;
++import static dev.tachyon.i18n.Lang.t;
++
++import dev.tachyon.Tachyon;
++import dev.tachyon.console.Tui.Line;
++import java.lang.management.ManagementFactory;
++import java.time.LocalTime;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Deque;
++import java.util.List;
++import java.util.Locale;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import org.bukkit.Bukkit;
++import org.bukkit.World;
++
++/**
++ * Live-Panel unten in der Konsole (jline-Statusbereich), im Stil eines Dashboards:
++ *
++ * <pre>
++ * ╔═ ■ TACHYON // LIVE ════════════════════════════ 26.3 · 1h 02m ═╗
++ * ║ TPS 20.0  MSPT 3.1 ms ▁▂▃▂  RAM ████░░░░ 1.2/4.0 GB  SPIELER 2/20 ║
++ * ║ WELTEN ● world 2  ● world_nether  ○ world_the_end  ○ test          ║
++ * ╠═ FEED ═════════════════════════════════════════════════════════════╣
++ * ║ ◆ 12:01 ▶ Jonas joined the game ◆ 12:02 ◇ world_nether geladen ... ║  ← Laufband
++ * ╚════════════════════════════════════════════════════════════════════╝
++ * </pre>
++ *
++ * Die Daten sammelt der Main-Thread einmal pro Sekunde (sample); ein eigener Thread zeichnet nur
++ * und laesst das Laufband durchlaufen. Kostet im Server-Tick praktisch nichts.
++ * Abschaltbar in tachyon.yml (console.live-panel) oder mit -Dtachyon.noPanel=true.
++ */
++public final class LivePanel {
++
++    private static final long FRAME_MS = 180;
++    private static final int MAX_EVENTS = 10;
++    private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
++    private static final String[] SPARK = {"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
++
++    private record WorldInfo(String name, World.Environment env, int state, int players) {
++        static final int LOADED = 0;
++        static final int LOADING = 1;
++        static final int SLEEPING = 2;
++    }
++
++    private record Snapshot(double tps, double mspt, boolean paused, int online, int max, List<WorldInfo> worlds,
++            int lazyLoads, int lazyUnloads, double cpu) {
++    }
++
++    private record Event(String time, String category, String text) {
++    }
++
++    private static volatile boolean enabled = !Boolean.getBoolean("tachyon.noPanel");
++    private static volatile Snapshot snap;
++    private static final double[] MSPT_HISTORY = new double[16];
++    private static int msptIndex;
++    private static final Deque<Event> EVENTS = new ArrayDeque<>();
++    private static int eventVersion;
++    private static ScheduledExecutorService exec;
++
++    // Laufband
++    private static int tickerOffset;
++    private static int tickerVersion = -1;
++    private static int tickerInfoMinute = -1;
++    private static char[] tickerChars = new char[0];
++    private static String[] tickerColors = new String[0];
++
++    private LivePanel() {
++    }
++
++    /** tachyon.yml: console.live-panel */
++    public static void configure(boolean on) {
++        enabled = on && !Boolean.getBoolean("tachyon.noPanel");
++        if (!enabled) {
++            stop();
++        } else if (TachyonConsole.liveSupported()) {
++            start();
++        }
++    }
++
++    static boolean active() {
++        return enabled && exec != null;
++    }
++
++    // ------------------------------------------------------------------ Daten (Main-Thread)
++
++    /** Einmal pro Sekunde vom Main-Thread (auch waehrend der Server-Pause). */
++    public static void sample(boolean paused) {
++        if (!enabled || !TachyonConsole.liveSupported()) {
++            return;
++        }
++        net.minecraft.server.MinecraftServer server = net.minecraft.server.MinecraftServer.getServer();
++        double tps = Math.min(20.0, server.recentTps[0]);
++        double mspt = server.getAverageTickTimeNanos() / 1_000_000.0;
++        List<WorldInfo> worlds = new ArrayList<>();
++        dev.tachyon.world.WorldManager wm = dev.tachyon.world.WorldManager.get();
++        for (World w : Bukkit.getWorlds()) {
++            boolean ready = wm == null || wm.isReady(w);
++            worlds.add(new WorldInfo(w.getName(), w.getEnvironment(), ready ? WorldInfo.LOADED : WorldInfo.LOADING, w.getPlayers().size()));
++        }
++        if (wm != null) {
++            String main = worlds.isEmpty() ? "" : worlds.get(0).name();
++            for (String name : wm.sleepingWorlds()) {
++                World.Environment env = name.equals(main + "_nether") ? World.Environment.NETHER
++                        : name.equals(main + "_the_end") ? World.Environment.THE_END : World.Environment.NORMAL;
++                worlds.add(new WorldInfo(name, env, WorldInfo.SLEEPING, 0));
++            }
++        }
++        int[] lazy = dev.tachyon.world.WorldManager.lazyStats();
++        double cpu = -1;
++        if (ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean os) {
++            cpu = os.getProcessCpuLoad();
++        }
++        synchronized (MSPT_HISTORY) {
++            MSPT_HISTORY[msptIndex++ % MSPT_HISTORY.length] = paused ? 0 : mspt;
++        }
++        snap = new Snapshot(tps, mspt, paused, Bukkit.getOnlinePlayers().size(), Bukkit.getMaxPlayers(), worlds, lazy[1], lazy[2], cpu);
++    }
++
++    /**
++     * Ereignis fuer das Laufband (thread-sicher).
++     *
++     * @param category join, leave, chat, cmd, lazy, world, ram, warn, error, info
++     */
++    public static void event(String category, String text) {
++        if (!enabled) {
++            return;
++        }
++        String clean = text.replaceAll("\u001B\\[[0-9;]*m", "").replaceAll("§.", "").replace('\n', ' ').strip();
++        if (clean.length() > 90) {
++            clean = clean.substring(0, 89) + "~";
++        }
++        synchronized (EVENTS) {
++            EVENTS.addFirst(new Event(LocalTime.now().format(HHMM), category, clean));
++            while (EVENTS.size() > MAX_EVENTS) {
++                EVENTS.removeLast();
++            }
++            eventVersion++;
++        }
++    }
++
++    /** Aus einer fertigen Log-Nachricht passende Ereignisse ableiten (Konsolen-Thread). */
++    static void fromLog(String level, String msg) {
++        if (!active()) {
++            return;
++        }
++        if (level.equals("WARN")) {
++            event("warn", msg);
++        } else if (level.equals("ERROR") || level.equals("FATAL")) {
++            event("error", msg);
++        } else if (msg.contains(" joined the game")) {
++            event("join", msg);
++        } else if (msg.contains(" left the game")) {
++            event("leave", msg);
++        } else if (msg.contains(" issued server command: ")) {
++            event("cmd", msg.replace(" issued server command: ", " › "));
++        } else if (msg.startsWith("<")) {
++            event("chat", msg);
++        } else if (msg.startsWith("[WorldManager] ✔")) {
++            event("world", msg.substring("[WorldManager] ✔".length()));
++        } else if (msg.startsWith("[RAM]")) {
++            event("ram", msg.substring("[RAM]".length()));
++        }
++    }
++
++    // ------------------------------------------------------------------ Zeichnen
++
++    static synchronized void start() {
++        if (!enabled || exec != null) {
++            return;
++        }
++        exec = Executors.newSingleThreadScheduledExecutor(r -> {
++            Thread th = new Thread(r, "Tachyon-Panel");
++            th.setDaemon(true);
++            th.setPriority(Thread.MIN_PRIORITY);
++            return th;
++        });
++        exec.scheduleAtFixedRate(TachyonConsole::redrawLiveLocked, 200, FRAME_MS, TimeUnit.MILLISECONDS);
++    }
++
++    public static synchronized void stop() {
++        if (exec != null) {
++            exec.shutdownNow();
++            exec = null;
++            TachyonConsole.redrawLiveLocked(); // Panel wegnehmen (nur noch evtl. Live-Balken)
++        }
++    }
++
++    /** Baut alle Zeilen des Panels. liveBars = laufende Ladebalken (Welt laden, Pregen). */
++    static List<String> render(int termWidth, Collection<Line> liveBars) {
++        List<String> out = new ArrayList<>();
++        int width = Math.max(60, Math.min(120, termWidth - 1));
++        int inner = width - 4;
++        Snapshot s = snap;
++
++        // Kopf
++        Line title = new Line().add(TITLE, "■ " + Tachyon.NAME.toUpperCase(Locale.ROOT) + " // LIVE");
++        Line right = new Line().add(MUTED, Tachyon.MC_VERSION + " · " + uptime());
++        out.add(Tui.top(width, title, right));
++
++        // Leistung
++        Line perf = new Line();
++        if (s == null) {
++            perf.add(MUTED, t("panel.waiting"));
++        } else {
++            if (s.paused()) {
++                perf.add(MUTED, "TPS ").add(PURPLE, "‖ " + t("panel.paused"));
++            } else {
++                perf.add(MUTED, "TPS ").add(Tui.tpsColor(s.tps()), String.format(Locale.ROOT, "%4.1f", s.tps()));
++                perf.sp(2).add(MUTED, "MSPT ").add(Tui.msptColor(s.mspt()), String.format(Locale.ROOT, "%4.1f ms", s.mspt())).sp(1);
++                perf.append(spark());
++            }
++            Runtime rt = Runtime.getRuntime();
++            long used = rt.totalMemory() - rt.freeMemory();
++            perf.sp(2).add(MUTED, "RAM ");
++            double ramFrac = used / (double) rt.maxMemory();
++            Tui.bar(perf, ramFrac, 10, ramFrac < 0.75 ? GOOD : ramFrac < 0.9 ? WARN : BAD);
++            perf.sp(1).add(VALUE, gb(used)).add(MUTED, "/" + gb(rt.maxMemory()) + " GB");
++            perf.sp(2).add(MUTED, t("panel.players") + " ").add(s.online() > 0 ? GOOD : VALUE, String.valueOf(s.online())).add(MUTED, "/" + s.max());
++            if (s.cpu() >= 0 && perf.length() + 10 <= inner) {
++                perf.sp(2).add(MUTED, "CPU ").add(s.cpu() < 0.6 ? TEXT : s.cpu() < 0.85 ? WARN : BAD, String.format(Locale.ROOT, "%.0f%%", s.cpu() * 100));
++            }
++        }
++        out.add(Tui.row(width, perf));
++
++        // Welten
++        if (s != null) {
++            Line worlds = new Line().add(MUTED, t("panel.worlds") + " ");
++            int shown = 0;
++            for (WorldInfo w : s.worlds()) {
++                Line item = new Line().sp(1);
++                String envColor = switch (w.env()) {
++                    case NETHER -> PINK;
++                    case THE_END -> PURPLE;
++                    default -> GOOD;
++                };
++                switch (w.state()) {
++                    case WorldInfo.LOADED -> item.add(envColor, "● ").add(TEXT, w.name());
++                    case WorldInfo.LOADING -> item.add(CYAN, "◐ ").add(CYAN, w.name());
++                    default -> item.add(DARK, "○ ").add(MUTED, w.name());
++                }
++                if (w.players() > 0) {
++                    item.add(VALUE, " " + w.players());
++                }
++                item.sp(1);
++                int rest = s.worlds().size() - shown - 1;
++                if (worlds.length() + item.length() + (rest > 0 ? 5 : 0) > inner) {
++                    worlds.add(MUTED, " +" + (s.worlds().size() - shown));
++                    break;
++                }
++                worlds.append(item);
++                shown++;
++            }
++            out.add(Tui.row(width, worlds));
++        }
++
++        // Laufende Ladebalken (Welt laden, Pregen)
++        for (Line bar : liveBars) {
++            out.add(Tui.row(width, bar));
++        }
++
++        // Laufband
++        Line feedRight = s == null ? null : new Line().add(MUTED, t("panel.lazy.stats", s.lazyLoads(), s.lazyUnloads()));
++        out.add(Tui.section(width, new Line().add(TITLE, t("panel.feed")), feedRight));
++        out.add(Tui.row(width, ticker(inner, s)));
++        out.add(Tui.bottom(width));
++        return out;
++    }
++
++    private static Line spark() {
++        Line l = new Line();
++        synchronized (MSPT_HISTORY) {
++            int n = MSPT_HISTORY.length;
++            for (int i = 0; i < n; i++) {
++                double v = MSPT_HISTORY[(msptIndex + i) % n];
++                int level = (int) Math.round(Math.min(1.0, v / 50.0) * (SPARK.length - 1));
++                l.add(v <= 0 ? DARK : Tui.msptColor(v), SPARK[level]);
++            }
++        }
++        return l;
++    }
++
++    /** Laufband: neueste Ereignisse zuerst, danach Infos; laeuft durch, wenn es nicht in die Zeile passt. */
++    private static Line ticker(int width, Snapshot s) {
++        int minute = (int) (System.currentTimeMillis() / 60_000L);
++        int version;
++        synchronized (EVENTS) {
++            version = eventVersion;
++        }
++        if (version != tickerVersion || minute != tickerInfoMinute) {
++            buildTicker(s, minute);
++            if (version != tickerVersion) {
++                tickerOffset = 0; // neues Ereignis: von vorne zeigen
++            }
++            tickerVersion = version;
++            tickerInfoMinute = minute;
++        }
++        int n = tickerChars.length;
++        Line line = new Line();
++        if (n <= width) {
++            for (int i = 0; i < n; i++) {
++                line.add(tickerColors[i], String.valueOf(tickerChars[i]));
++            }
++            return line;
++        }
++        // Gleiche Farben zusammenfassen, damit nicht jedes Zeichen einen eigenen Farbcode bekommt
++        StringBuilder run = new StringBuilder();
++        String runColor = null;
++        for (int i = 0; i < width; i++) {
++            int idx = (tickerOffset + i) % n;
++            String col = tickerColors[idx];
++            if (run.length() > 0 && !java.util.Objects.equals(col, runColor)) {
++                line.add(runColor, run.toString());
++                run.setLength(0);
++            }
++            runColor = col;
++            run.append(tickerChars[idx]);
++        }
++        if (run.length() > 0) {
++            line.add(runColor, run.toString());
++        }
++        tickerOffset = (tickerOffset + 1) % n;
++        return line;
++    }
++
++    private static void buildTicker(Snapshot s, int minute) {
++        Line all = new Line();
++        List<Event> events;
++        synchronized (EVENTS) {
++            events = new ArrayList<>(EVENTS);
++        }
++        for (Event e : events) {
++            all.add(DARK, "◆ ").add(MUTED, e.time() + " ");
++            switch (e.category()) {
++                case "join" -> all.add(GOOD, "▶ " + e.text());
++                case "leave" -> all.add(WARN, "◀ " + e.text());
++                case "cmd" -> all.add(PINK, "› " + e.text());
++                case "chat" -> all.add(TEXT, e.text());
++                case "lazy" -> all.add(PURPLE, "◇ " + e.text());
++                case "world" -> all.add(CYAN, "✔ " + e.text());
++                case "ram" -> all.add(PURPLE, "⇄ " + e.text());
++                case "warn" -> all.add(WARN, "! " + e.text());
++                case "error" -> all.add(BAD, "✖ " + e.text());
++                default -> all.add(TEXT, e.text());
++            }
++            all.sp(3);
++        }
++        // Infos, die immer mitlaufen
++        all.add(DARK, "◆ ").add(MUTED, t("panel.info.uptime", uptime())).sp(3);
++        long sleeping = s == null ? 0 : s.worlds().stream().filter(w -> w.state() == WorldInfo.SLEEPING).count();
++        if (sleeping > 0) {
++            all.add(DARK, "◆ ").add(PURPLE, t("panel.info.lazy", sleeping)).sp(3);
++        }
++        String[] tips = t("panel.tips").split("\\|");
++        all.add(DARK, "◆ ").add(MUTED, tips[Math.floorMod(minute, tips.length)].strip()).sp(3);
++
++        String rendered = all.render();
++        // In Zeichen + Farbe pro Zeichen zerlegen
++        List<Character> chars = new ArrayList<>();
++        List<String> cols = new ArrayList<>();
++        String cur = null;
++        for (int i = 0; i < rendered.length(); i++) {
++            char ch = rendered.charAt(i);
++            if (ch == '\u001B') {
++                int end = rendered.indexOf('m', i);
++                String code = rendered.substring(i, end + 1);
++                cur = code.equals(Tui.R) ? null : code;
++                i = end;
++                continue;
++            }
++            chars.add(ch);
++            cols.add(cur);
++        }
++        char[] c = new char[chars.size()];
++        for (int i = 0; i < c.length; i++) {
++            c[i] = chars.get(i);
++        }
++        tickerChars = c;
++        tickerColors = cols.toArray(new String[0]);
++        if (tickerOffset >= c.length) {
++            tickerOffset = 0;
++        }
++    }
++
++    private static String uptime() {
++        long s = ManagementFactory.getRuntimeMXBean().getUptime() / 1000;
++        long h = s / 3600;
++        long m = (s % 3600) / 60;
++        if (h > 0) {
++            return h + "h " + String.format("%02dm", m);
++        }
++        return m + "m " + String.format("%02ds", s % 60);
++    }
++
++    private static String gb(long bytes) {
++        return String.format(Locale.GERMANY, "%.1f", bytes / (1024.0 * 1024 * 1024));
++    }
++}
 diff --git a/src/main/java/dev/tachyon/console/TachyonConsole.java b/src/main/java/dev/tachyon/console/TachyonConsole.java
 new file mode 100644
-index 000000000..9ed6d989e
+index 000000000..7f9e29d73
 --- /dev/null
 +++ b/src/main/java/dev/tachyon/console/TachyonConsole.java
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,832 @@
 +package dev.tachyon.console;
 +
 +import dev.tachyon.Tachyon;
@@ -402,7 +822,7 @@ index 000000000..9ed6d989e
 +
 +    private static volatile org.jline.terminal.Terminal terminal;
 +    private static org.jline.utils.Status status;
-+    private static final java.util.Map<String, String> LIVE = new java.util.LinkedHashMap<>();
++    private static final java.util.Map<String, Tui.Line> LIVE = new java.util.LinkedHashMap<>();
 +
 +    /** Lock, den auch der Konsolen-Thread beim Schreiben nutzt (damit sich Log und Statuszeile nicht zerschneiden). */
 +    public static Object outputLock() {
@@ -413,6 +833,9 @@ index 000000000..9ed6d989e
 +    public static void attachTerminal(org.jline.terminal.Terminal t) {
 +        if (COLOR && t != null && !t.getType().startsWith(org.jline.terminal.Terminal.TYPE_DUMB)) {
 +            terminal = t;
++            if (!startupActive) {
++                LivePanel.start();
++            }
 +        }
 +    }
 +
@@ -421,8 +844,13 @@ index 000000000..9ed6d989e
 +        return terminal != null && !startupActive;
 +    }
 +
++    /** Ereignis fuer das Laufband im Live-Panel (z.B. "lazy", "world"). */
++    public static void event(String category, String text) {
++        LivePanel.event(category, text);
++    }
++
 +    /**
-+     * Zeigt oder aktualisiert einen Live-Balken unten in der Konsole.
++     * Zeigt oder aktualisiert einen Live-Balken unten in der Konsole (im Live-Panel, falls aktiv).
 +     *
 +     * @param id eindeutige Kennung (z.B. "world:test")
 +     * @param fraction Fortschritt 0..1
@@ -433,12 +861,11 @@ index 000000000..9ed6d989e
 +        if (!liveSupported()) {
 +            return;
 +        }
-+        int width = 24;
 +        double f = Math.max(0, Math.min(1, fraction));
-+        int filled = (int) Math.round(width * f);
-+        String line = " " + CYAN + "\u2588".repeat(filled) + DIM + "\u2591".repeat(width - filled) + RESET
-+                + BOLD + String.format(" %3d%%", Math.round(f * 100)) + RESET + "  " + label
-+                + DIM + String.format(Locale.GERMANY, "  %.1f s", seconds) + RESET;
++        Tui.Line line = new Tui.Line().add(Tui.CYAN, "\u25D0 ");
++        Tui.bar(line, f, 20, Tui.PURPLE);
++        line.add(Tui.VALUE, String.format(" %3d%%", Math.round(f * 100))).sp(2).add(Tui.TEXT, label)
++                .add(Tui.MUTED, String.format(Locale.GERMANY, "  %.1f s", seconds));
 +        synchronized (LOCK) {
 +            LIVE.put(id, line);
 +            redrawLive();
@@ -454,6 +881,13 @@ index 000000000..9ed6d989e
 +        }
 +    }
 +
++    /** Vom Panel-Thread: neu zeichnen (Laufband weiterschieben). */
++    static void redrawLiveLocked() {
++        synchronized (LOCK) {
++            redrawLive();
++        }
++    }
++
 +    private static void redrawLive() {
 +        org.jline.terminal.Terminal t = terminal;
 +        if (t == null) {
@@ -464,16 +898,28 @@ index 000000000..9ed6d989e
 +                status = org.jline.utils.Status.getStatus(t);
 +                if (status == null) {
 +                    terminal = null;
++                    LivePanel.stop();
 +                    return;
 +                }
 +            }
-+            List<org.jline.utils.AttributedString> lines = new ArrayList<>();
-+            for (String l : LIVE.values()) {
++            int width = t.getWidth() > 0 ? t.getWidth() : 100;
++            List<String> rendered;
++            if (LivePanel.active()) {
++                rendered = LivePanel.render(width, LIVE.values());
++            } else {
++                rendered = new ArrayList<>();
++                for (Tui.Line l : LIVE.values()) {
++                    rendered.add(" " + l.fit(Math.max(20, width - 2)));
++                }
++            }
++            List<org.jline.utils.AttributedString> lines = new ArrayList<>(rendered.size());
++            for (String l : rendered) {
 +                lines.add(org.jline.utils.AttributedString.fromAnsi(l));
 +            }
 +            status.update(lines);
 +        } catch (Throwable e) {
 +            terminal = null; // Terminal kann keine Statuszeile: dann eben ohne Live-Balken
++            LivePanel.stop();
 +        }
 +    }
 +
@@ -522,6 +968,14 @@ index 000000000..9ed6d989e
 +    /** Nach "Done": Balken auf 100 %, dann Zusammenfassung, was geladen wurde. */
 +    public static void ready(int port) {
 +        progress(1.0, t("progress.ready"));
++        if (INTERACTIVE && !VERBOSE) {
++            try {
++                readyDashboard(port);
++                return;
++            } catch (Throwable e) {
++                log().warn("Dashboard: " + e); // Fallback auf die einfache Zusammenfassung
++            }
++        }
 +        double secs = uptimeSeconds();
 +        Runtime rt = Runtime.getRuntime();
 +
@@ -593,6 +1047,137 @@ index 000000000..9ed6d989e
 +        STARTUP_DONE.countDown();
 +    }
 +
++    /** Startuebersicht im Dashboard-Look (Doppelrahmen, Abschnitte, farbige Werte). */
++    private static void readyDashboard(int port) {
++        double secs = uptimeSeconds();
++        Runtime rt = Runtime.getRuntime();
++        org.jline.terminal.Terminal term = terminal;
++        int width = Math.max(72, Math.min(100, (term != null && term.getWidth() > 0 ? term.getWidth() : 90) - 4));
++        int inner = width - 4;
++        List<String> out = new ArrayList<>();
++        Tui.setColor(true);
++
++        String state = errors > 0 ? Tui.BAD : warnings > 0 ? Tui.WARN : Tui.GOOD;
++        out.add(Tui.top(width, new Tui.Line().add(Tui.TITLE, "\u25A0 " + Tachyon.NAME.toUpperCase(Locale.ROOT) + " " + Tachyon.MC_VERSION + " // " + t("dash.ready")),
++                new Tui.Line().add(Tui.MUTED, t("dash.started_in", String.format(Locale.GERMANY, "%.1f", secs)))));
++        out.add(Tui.row(width, new Tui.Line()));
++        Tui.Line info = new Tui.Line()
++                .add(Tui.MUTED, "PORT ").add(Tui.VALUE, String.valueOf(port)).sp(3)
++                .add(Tui.MUTED, t("dash.slots") + " ").add(Tui.VALUE, String.valueOf(Bukkit.getMaxPlayers())).sp(3)
++                .add(Tui.MUTED, t("dash.mode") + " ").add(Tui.VALUE, t(Bukkit.getOnlineMode() ? "dash.mode.online" : "dash.mode.offline")).sp(3)
++                .add(Tui.MUTED, "WHITELIST ").add(Bukkit.hasWhitelist() ? Tui.GOOD : Tui.VALUE, t(Bukkit.hasWhitelist() ? "dash.on" : "dash.off")).sp(3)
++                .add(Tui.MUTED, "START ").add(state, errors == 0 && warnings == 0 ? "\u25CF " + t("dash.start.ok") : "\u25B2 " + t("dash.start.problems", warnings, errors));
++        out.add(Tui.row(width, info));
++        out.add(Tui.row(width, new Tui.Line()));
++
++        // Welten: geladen + warten auf ersten Besucher (Lazy)
++        List<String> deferred = dev.tachyon.world.WorldManager.lazyDeferredWorlds();
++        out.add(Tui.section(width, new Tui.Line().add(Tui.TITLE, t("dash.worlds")),
++                new Tui.Line().add(Tui.MUTED, t("dash.worlds.count", Bukkit.getWorlds().size(), deferred.size()))));
++        int nameWidth = 14;
++        for (World w : Bukkit.getWorlds()) {
++            nameWidth = Math.max(nameWidth, w.getName().length() + 2);
++        }
++        for (String n : deferred) {
++            nameWidth = Math.max(nameWidth, n.length() + 2);
++        }
++        String mainName = Bukkit.getWorlds().isEmpty() ? "" : Bukkit.getWorlds().get(0).getName();
++        for (World w : Bukkit.getWorlds()) {
++            out.add(Tui.row(width, worldRow(w.getName(), w.getEnvironment(), true, nameWidth)));
++        }
++        for (String n : deferred) {
++            World.Environment env = n.equals(mainName + "_nether") ? World.Environment.NETHER
++                    : n.equals(mainName + "_the_end") ? World.Environment.THE_END : World.Environment.NORMAL;
++            out.add(Tui.row(width, worldRow(n, env, false, nameWidth)));
++        }
++
++        // Plugins
++        Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
++        int disabled = 0;
++        StringJoiner pl = new StringJoiner("  \u00B7  ");
++        for (Plugin plugin : plugins) {
++            if (plugin.isEnabled()) {
++                pl.add(plugin.getName() + " " + plugin.getDescription().getVersion());
++            } else {
++                disabled++;
++            }
++        }
++        out.add(Tui.section(width, new Tui.Line().add(Tui.TITLE, "PLUGINS"),
++                new Tui.Line().add(disabled > 0 ? Tui.BAD : Tui.MUTED, t("dash.plugins.count", plugins.length - disabled, disabled))));
++        if (plugins.length == 0) {
++            out.add(Tui.row(width, new Tui.Line().sp(1).add(Tui.MUTED, t("summary.plugins.none"))));
++        } else {
++            for (String chunk : wrap(pl.toString(), inner - 2)) {
++                out.add(Tui.row(width, new Tui.Line().sp(1).add(Tui.TEXT, chunk)));
++            }
++        }
++
++        // System
++        out.add(Tui.section(width, new Tui.Line().add(Tui.TITLE, "SYSTEM"), null));
++        long used = rt.totalMemory() - rt.freeMemory();
++        Tui.Line sys = new Tui.Line().sp(1)
++                .add(Tui.MUTED, "JAVA ").add(Tui.VALUE, String.valueOf(Runtime.version().feature())).sp(3)
++                .add(Tui.MUTED, "THREADS ").add(Tui.VALUE, String.valueOf(rt.availableProcessors())).sp(3)
++                .add(Tui.MUTED, "RAM ");
++        Tui.bar(sys, used / (double) rt.maxMemory(), 16, Tui.GOOD);
++        sys.sp(1).add(Tui.VALUE, formatMb(used)).add(Tui.MUTED, " / " + formatMb(rt.maxMemory()));
++        out.add(Tui.row(width, sys));
++        Tui.Line cmds = new Tui.Line().sp(1).add(Tui.MUTED, t("dash.commands") + " ");
++        String[] list = t("summary.commands.list").split("\u00B7");
++        for (int i = 0; i < list.length; i++) {
++            if (i > 0) {
++                cmds.add(Tui.DARK, " \u00B7 ");
++            }
++            String part = list[i].strip();
++            int sp = part.indexOf(' ');
++            if (sp > 0) {
++                cmds.add(Tui.PINK, part.substring(0, sp)).add(Tui.MUTED, part.substring(sp));
++            } else {
++                cmds.add(Tui.PINK, part);
++            }
++        }
++        out.add(Tui.row(width, cmds));
++        out.add(Tui.bottom(width));
++
++        String nl = System.lineSeparator();
++        StringBuilder sb = new StringBuilder();
++        sb.append(nl).append(nl);
++        for (String l : out) {
++            sb.append("  ").append(l).append(nl);
++        }
++        synchronized (LOCK) {
++            OUT.print(sb);
++            OUT.flush();
++            startupActive = false;
++        }
++        STARTUP_DONE.countDown();
++        if (terminal != null) {
++            LivePanel.start();
++        }
++    }
++
++    private static Tui.Line worldRow(String name, World.Environment env, boolean loaded, int nameWidth) {
++        String envColor = switch (env) {
++            case NETHER -> Tui.PINK;
++            case THE_END -> Tui.PURPLE;
++            default -> Tui.GOOD;
++        };
++        String envName = switch (env) {
++            case NETHER -> "NETHER";
++            case THE_END -> "END";
++            default -> "OVERWORLD";
++        };
++        Tui.Line l = new Tui.Line().sp(1);
++        if (loaded) {
++            l.add(envColor, "\u25CF ").add(Tui.VALUE, name);
++        } else {
++            l.add(Tui.DARK, "\u25CB ").add(Tui.TEXT, name);
++        }
++        l.sp(nameWidth - name.length()).add(envColor, envName).sp(12 - envName.length());
++        l.add(loaded ? Tui.GOOD : Tui.PURPLE, t(loaded ? "dash.world.loaded" : "dash.world.lazy"));
++        return l;
++    }
++
 +    private static String colorLabel(String l) {
 +        if (!COLOR || l.length() < 12 || l.isBlank()) {
 +            return l;
@@ -650,16 +1235,17 @@ index 000000000..9ed6d989e
 +        String level = p[1];
 +        String thread = p[2];
 +        String msg = p[3];
++        LivePanel.fromLog(level, msg); // Tachyon - Laufband im Live-Panel
 +        if (!color) {
 +            return "[" + time + "] [" + thread + "/" + level + "]: " + msg.replace('✔', '+'); // klassisches Format (Pipes, Panels)
 +        }
 +        StringBuilder sb = new StringBuilder(msg.length() + 48);
-+        sb.append(DIM).append(time).append(RESET).append(' ');
++        sb.append(Tui.MUTED).append(time).append(RESET).append(' ');
 +        switch (level) {
-+            case "WARN" -> sb.append(YELLOW).append(BOLD).append("WARN ").append(RESET);
-+            case "ERROR", "FATAL" -> sb.append(RED).append(BOLD).append("FEHL ").append(RESET);
-+            case "DEBUG", "TRACE" -> sb.append(DIM).append("DEBUG").append(RESET);
-+            default -> sb.append(DIM).append("\u2502    ").append(RESET);
++            case "WARN" -> sb.append(Tui.WARN).append(BOLD).append("\u25B2 WARN").append(RESET);
++            case "ERROR", "FATAL" -> sb.append(Tui.BAD).append(BOLD).append("\u2716 FEHL").append(RESET);
++            case "DEBUG", "TRACE" -> sb.append(Tui.DARK).append("  DEBG").append(RESET);
++            default -> sb.append(Tui.FRAME).append("\u2551     ").append(RESET);
 +        }
 +        sb.append(' ');
 +        if (!"Server thread".equals(thread)) {
@@ -671,37 +1257,208 @@ index 000000000..9ed6d989e
 +
 +    private static String colorMessage(String level, String msg) {
 +        if (level.equals("WARN")) {
-+            return YELLOW + msg;
++            return Tui.WARN + msg;
 +        }
 +        if (level.equals("ERROR") || level.equals("FATAL")) {
-+            return RED + msg;
++            return Tui.BAD + msg;
 +        }
 +        if (msg.startsWith("Done (")) {
-+            return GREEN + BOLD + msg;
++            return Tui.GOOD + BOLD + msg;
 +        }
 +        if (msg.contains(" joined the game")) {
-+            return GREEN + "\u25B6 " + msg;
++            return Tui.GOOD + "\u25B6 " + msg;
 +        }
 +        if (msg.contains(" left the game")) {
-+            return YELLOW + "\u25C0 " + msg;
++            return Tui.WARN + "\u25C0 " + msg;
 +        }
 +        if (msg.contains(" issued server command: ")) {
-+            return MAGENTA + msg;
++            int i = msg.indexOf(" issued server command: ");
++            return Tui.VALUE + msg.substring(0, i) + RESET + Tui.MUTED + " \u203A " + RESET + Tui.PINK + msg.substring(i + " issued server command: ".length());
 +        }
-+        if (msg.startsWith("[WorldManager] ✔")) {
-+            return GREEN + BOLD + "✔" + RESET + GREEN + msg.substring("[WorldManager] ✔".length());
++        if (msg.startsWith("[WorldManager] \u2714")) {
++            return Tui.GOOD + BOLD + "\u2714" + RESET + Tui.GOOD + msg.substring("[WorldManager] \u2714".length());
 +        }
 +        if (msg.startsWith("[RAM]")) {
-+            return MAGENTA + BOLD + "⇄ RAM" + RESET + MAGENTA + msg.substring("[RAM]".length());
++            return Tui.PURPLE + BOLD + "\u21C4 RAM" + RESET + Tui.PURPLE + msg.substring("[RAM]".length());
++        }
++        if (msg.startsWith("[Lazy]")) {
++            return Tui.PURPLE + BOLD + "\u25C7 LAZY" + RESET + Tui.TITLE.replace("1;", "") + msg.substring("[Lazy]".length());
 +        }
 +        if (msg.startsWith("[WorldManager]") || msg.startsWith("[Tachyon]")) {
 +            int close = msg.indexOf(']');
-+            return CYAN + BOLD + msg.substring(0, close + 1) + RESET + CYAN + msg.substring(close + 1);
++            return Tui.CYAN + BOLD + msg.substring(0, close + 1) + RESET + Tui.CYAN + msg.substring(close + 1);
 +        }
 +        if (msg.startsWith("<")) {
-+            return BLUE + msg; // Chat
++            int close = msg.indexOf('>');
++            return close > 0 ? Tui.VALUE + msg.substring(0, close + 1) + RESET + Tui.TEXT + msg.substring(close + 1) : Tui.TEXT + msg; // Chat
 +        }
 +        return msg;
++    }
++}
+diff --git a/src/main/java/dev/tachyon/console/Tui.java b/src/main/java/dev/tachyon/console/Tui.java
+new file mode 100644
+index 000000000..4ea39c70f
+--- /dev/null
++++ b/src/main/java/dev/tachyon/console/Tui.java
+@@ -0,0 +1,160 @@
++package dev.tachyon.console;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Bausteine fuer die Tachyon-Konsole im "Dashboard"-Look: Farbpalette (256 Farben),
++ * Zeilen aus farbigen Segmenten mit sichtbarer Breite und Doppelrahmen (╔═╗ ║ ╠═╣ ╚═╝).
++ */
++final class Tui {
++
++    // Farbpalette (xterm-256): Rahmen violett, Titel flieder, Werte weiss, Akzente gruen/gold/cyan/pink
++    static final String R = "\u001B[0m";
++    static final String FRAME = "\u001B[38;5;61m";
++    static final String TITLE = "\u001B[1;38;5;183m";
++    static final String MUTED = "\u001B[38;5;244m";
++    static final String DARK = "\u001B[38;5;239m";
++    static final String TEXT = "\u001B[38;5;252m";
++    static final String VALUE = "\u001B[1;38;5;255m";
++    static final String GOOD = "\u001B[38;5;84m";
++    static final String WARN = "\u001B[38;5;221m";
++    static final String BAD = "\u001B[38;5;203m";
++    static final String PURPLE = "\u001B[38;5;141m";
++    static final String CYAN = "\u001B[38;5;87m";
++    static final String PINK = "\u001B[38;5;213m";
++
++    private static boolean color = true;
++
++    private Tui() {
++    }
++
++    /** Ohne Farben (Pipe/Panel) werden alle Farbcodes weggelassen. */
++    static void setColor(boolean on) {
++        color = on;
++    }
++
++    static String tpsColor(double tps) {
++        return tps >= 19.5 ? GOOD : tps >= 15 ? WARN : BAD;
++    }
++
++    static String msptColor(double mspt) {
++        return mspt <= 35 ? GOOD : mspt <= 50 ? WARN : BAD;
++    }
++
++    /** Balken aus █ und ░. */
++    static void bar(Line line, double fraction, int width, String fill) {
++        double f = Math.max(0, Math.min(1, fraction));
++        int filled = (int) Math.round(width * f);
++        line.add(fill, "█".repeat(filled)).add(DARK, "░".repeat(width - filled));
++    }
++
++    /** Eine Zeile aus farbigen Segmenten; kennt ihre sichtbare Breite und kann auf eine Breite gekuerzt/aufgefuellt werden. */
++    static final class Line {
++        private final List<String> colors = new ArrayList<>();
++        private final List<String> texts = new ArrayList<>();
++        private int len;
++
++        Line add(String col, String text) {
++            if (!text.isEmpty()) {
++                colors.add(col);
++                texts.add(text);
++                len += text.length();
++            }
++            return this;
++        }
++
++        Line add(String text) {
++            return add(null, text);
++        }
++
++        Line sp(int n) {
++            return n > 0 ? add(null, " ".repeat(n)) : this;
++        }
++
++        Line append(Line other) {
++            for (int i = 0; i < other.texts.size(); i++) {
++                add(other.colors.get(i), other.texts.get(i));
++            }
++            return this;
++        }
++
++        int length() {
++            return len;
++        }
++
++        /** Exakt width Zeichen breit (abgeschnitten mit ~ oder mit Leerzeichen aufgefuellt). */
++        String fit(int width) {
++            StringBuilder sb = new StringBuilder();
++            int used = 0;
++            for (int i = 0; i < texts.size() && used < width; i++) {
++                String t = texts.get(i);
++                if (used + t.length() > width) {
++                    t = t.substring(0, Math.max(0, width - used - 1)) + "~";
++                }
++                String col = colors.get(i);
++                if (color && col != null) {
++                    sb.append(col).append(t).append(R);
++                } else {
++                    sb.append(t);
++                }
++                used += t.length();
++            }
++            sb.append(" ".repeat(Math.max(0, width - used)));
++            return sb.toString();
++        }
++
++        String render() {
++            return fit(len);
++        }
++    }
++
++    // ------------------------------------------------------------------ Rahmen
++
++    private static String f(String s) {
++        return color ? FRAME + s + R : s;
++    }
++
++    private static String h(int n) {
++        return "═".repeat(Math.max(0, n));
++    }
++
++    /** ╔═ TITEL ═════ rechts ═╗ */
++    static String top(int width, Line title, Line right) {
++        int fill = width - 6 - title.length() - (right == null ? 0 : right.length() + 2);
++        StringBuilder sb = new StringBuilder();
++        sb.append(f("╔═ ")).append(title.render()).append(f(" " + h(fill)));
++        if (right != null) {
++            sb.append(' ').append(right.render()).append(' ');
++        }
++        sb.append(f("═╗"));
++        return sb.toString();
++    }
++
++    /** ║ Inhalt ║ */
++    static String row(int width, Line content) {
++        return f("║") + " " + content.fit(width - 4) + " " + f("║");
++    }
++
++    /** ╠═ TITEL ═════ rechts ═╣ */
++    static String section(int width, Line title, Line right) {
++        int fill = width - 6 - title.length() - (right == null ? 0 : right.length() + 2);
++        StringBuilder sb = new StringBuilder();
++        sb.append(f("╠═ ")).append(title.render()).append(f(" " + h(fill)));
++        if (right != null) {
++            sb.append(' ').append(right.render()).append(' ');
++        }
++        sb.append(f("═╣"));
++        return sb.toString();
++    }
++
++    /** ╚══════╝ */
++    static String bottom(int width) {
++        return f("╚" + h(width - 2) + "╝");
++    }
++
++    /** Sichtbare Laenge eines Strings mit ANSI-Farbcodes. */
++    static int visible(String s) {
++        return s.replaceAll("\u001B\\[[0-9;]*m", "").length();
 +    }
 +}
 diff --git a/src/main/java/dev/tachyon/i18n/Lang.java b/src/main/java/dev/tachyon/i18n/Lang.java
@@ -1672,10 +2429,10 @@ index 000000000..052d7bf9b
 +}
 diff --git a/src/main/java/dev/tachyon/world/WorldManager.java b/src/main/java/dev/tachyon/world/WorldManager.java
 new file mode 100644
-index 000000000..d02380de8
+index 000000000..93f60c7a8
 --- /dev/null
 +++ b/src/main/java/dev/tachyon/world/WorldManager.java
-@@ -0,0 +1,1085 @@
+@@ -0,0 +1,1320 @@
 +package dev.tachyon.world;
 +
 +import java.io.File;
@@ -1691,6 +2448,7 @@ index 000000000..d02380de8
 +import java.util.Collections;
 +import java.util.Deque;
 +import java.util.HashMap;
++import java.util.HashSet;
 +import java.util.IdentityHashMap;
 +import java.util.List;
 +import java.util.Locale;
@@ -1780,6 +2538,21 @@ index 000000000..d02380de8
 +    private final Map<String, Long> lastOccupied = new HashMap<>();
 +    private final Set<String> sleeping = new TreeSet<>();
 +
++    // Lazy-Worlds: Welten erst laden, wenn sie wirklich jemand benutzt (Portal, Join, Respawn, /wm tp)
++    /** Config: lazy-worlds.enabled - Nether/End werden beim Start uebersprungen und bei Bedarf geladen. */
++    private boolean lazyWorldsEnabled = true;
++    /** Config: lazy-worlds.world-manager-worlds - auch /wm-Welten mit autoload erst bei Bedarf laden. */
++    private boolean lazyManagedWorlds = true;
++    /** Config: lazy-worlds.unload-after-seconds - leere Nether/End nach so vielen Sekunden wieder entladen (0 = nie). */
++    private int lazyUnloadSeconds = 120;
++    /** Welten, die gerade synchron nachgeladen werden (Schutz gegen Rekursion). */
++    private final Set<String> lazyLoading = new HashSet<>();
++    /** Lazy-Welt -> Zeitpunkt, seit dem sie leer ist. */
++    private final Map<String, Long> lazyEmptySince = new HashMap<>();
++    /** Statistik fuer die Konsole: wie oft wurde bei Bedarf geladen / entladen. */
++    private int lazyLoads;
++    private int lazyUnloads;
++
 +    // Pregenerator
 +    private PregenTask pregen;
 +    private long lastTickNanos;
@@ -1843,7 +2616,13 @@ index 000000000..d02380de8
 +            return;
 +        }
 +        wm.drainQueue(); // z.B. "Welt bereit" auch ohne Spieler melden
-+        if (++wm.pausedTicks % 200 == 0) {
++        if (++wm.pausedTicks % 20 == 0) {
++            dev.tachyon.console.LivePanel.sample(true);
++        }
++        if (wm.pausedTicks % 40 == 0) {
++            wm.checkLazyUnload();
++        }
++        if (wm.pausedTicks % 200 == 0) {
 +            wm.unloadIdleWorlds();
 +        }
 +        dev.tachyon.perf.MemoryManager.tick(); // RAM zurueckgeben / Schlafmodus
@@ -1859,8 +2638,178 @@ index 000000000..d02380de8
 +
 +    public static void shutdown() {
 +        WorldManager wm = instance;
++        dev.tachyon.console.LivePanel.stop(); // Konsole wieder normal
 +        if (wm != null) {
 +            wm.io.shutdown();
++        }
++    }
++
++    // ------------------------------------------------------------------ Lazy-Worlds (erst bei Bedarf laden)
++
++    /** Lazy-Worlds aktiv? Hook fuer MinecraftServer#loadWorld0 (Nether/End beim Start ueberspringen). */
++    public static boolean lazyWorldsEnabled() {
++        WorldManager wm = instance;
++        return wm != null && wm.lazyWorldsEnabled;
++    }
++
++    /** Fuer die Konsole: {geladene Lazy-Welten, Ladevorgaenge bei Bedarf, Entladungen}. */
++    public static int[] lazyStats() {
++        WorldManager wm = instance;
++        if (wm == null) {
++            return new int[] {0, 0, 0};
++        }
++        return new int[] {wm.sleepingWorlds().size(), wm.lazyLoads, wm.lazyUnloads};
++    }
++
++    /**
++     * Kern-Hook (Portal, Respawn): Die Zielwelt ist nicht geladen - jetzt sofort laden.
++     * Das Laden selbst ist schnell (keine Spawnsuche, keine Chunk-Wartezeit auf dem Main-Thread),
++     * danach laeuft der Vanilla-Code normal weiter (Portal-Suche/-Bau, End-Plattform, Respawn-Anker).
++     *
++     * @return die geladene Welt oder null (Lazy aus, Welt deaktiviert, Fehler)
++     */
++    public static ServerLevel loadLazyLevel(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> key, String reason, net.minecraft.server.level.ServerPlayer player) {
++        WorldManager wm = instance;
++        if (wm == null || key == null || !Bukkit.isPrimaryThread() || Bukkit.getWorlds().isEmpty()) {
++            return null;
++        }
++        String name = wm.lazyNameFor(key.identifier().getNamespace(), key.identifier().getPath());
++        return name == null ? null : wm.loadLazyNow(name, reason, player);
++    }
++
++    /** Kern-Hook (Spieler-Daten beim Join): "Dimension" aus den Spielerdaten, z.B. minecraft:the_nether. */
++    public static ServerLevel loadLazyLevelForJoin(String dimension, net.minecraft.server.level.ServerPlayer player) {
++        WorldManager wm = instance;
++        if (wm == null || dimension == null || dimension.isEmpty() || !Bukkit.isPrimaryThread() || Bukkit.getWorlds().isEmpty()) {
++            return null;
++        }
++        int colon = dimension.indexOf(':');
++        String ns = colon < 0 ? "minecraft" : dimension.substring(0, colon);
++        String path = colon < 0 ? dimension : dimension.substring(colon + 1);
++        String name = wm.lazyNameFor(ns, path);
++        return name == null ? null : wm.loadLazyNow(name, "join", player);
++    }
++
++    /** Welten, die beim Start bewusst nicht geladen wurden und auf den ersten Besucher warten (fuer die Startuebersicht). */
++    public static List<String> lazyDeferredWorlds() {
++        WorldManager wm = instance;
++        List<String> out = new ArrayList<>();
++        if (wm == null || !wm.lazyWorldsEnabled || Bukkit.getWorlds().isEmpty()) {
++            return out;
++        }
++        String main = Bukkit.getWorlds().get(0).getName();
++        if (Bukkit.getAllowNether() && Bukkit.getWorld(main + "_nether") == null) {
++            out.add(main + "_nether");
++        }
++        if (Bukkit.getAllowEnd() && Bukkit.getWorld(main + "_the_end") == null) {
++            out.add(main + "_the_end");
++        }
++        if (wm.lazyManagedWorlds) {
++            for (String name : wm.managedWorlds()) {
++                if (wm.isAutoload(name) && Bukkit.getWorld(name) == null && !out.contains(name)) {
++                    out.add(name);
++                }
++            }
++        }
++        return out;
++    }
++
++    /** Dimension -> Bukkit-Weltname, sofern Tachyon diese Welt bei Bedarf laden darf. */
++    private String lazyNameFor(String namespace, String path) {
++        String main = Bukkit.getWorlds().get(0).getName();
++        if ("minecraft".equals(namespace) && "the_nether".equals(path)) {
++            return lazyWorldsEnabled && Bukkit.getAllowNether() ? main + "_nether" : null;
++        }
++        if ("minecraft".equals(namespace) && "the_end".equals(path)) {
++            return lazyWorldsEnabled && Bukkit.getAllowEnd() ? main + "_the_end" : null;
++        }
++        if (!"minecraft".equals(namespace) || "overworld".equals(path)) {
++            return null;
++        }
++        // Eigene Welten haben den Schluessel minecraft:<name in Kleinbuchstaben>
++        for (String managed : managedWorlds()) {
++            if (managed.toLowerCase(Locale.ROOT).equals(path) && worldExistsOnDisk(managed)) {
++                return managed;
++            }
++        }
++        return null;
++    }
++
++    private ServerLevel loadLazyNow(String name, String reason, net.minecraft.server.level.ServerPlayer player) {
++        World existing = Bukkit.getWorld(name);
++        if (existing != null) {
++            return ((CraftWorld) existing).getHandle();
++        }
++        if (!lazyLoading.add(name.toLowerCase(Locale.ROOT))) {
++            return null; // laedt gerade schon (Rekursion)
++        }
++        long start = System.nanoTime();
++        try {
++            World main = Bukkit.getWorlds().get(0);
++            World.Environment env = name.equals(main.getName() + "_nether") ? World.Environment.NETHER
++                    : name.equals(main.getName() + "_the_end") ? World.Environment.THE_END : null;
++            WorldSpec spec = storedSpec(name);
++            if (env != null && (spec == null || spec.environment() != env)) {
++                // Wie Vanilla: Nether/End teilen sich den Seed der Hauptwelt
++                spec = new WorldSpec(name, env, WorldSpec.Type.NORMAL, main.getSeed(), true);
++            }
++            if (spec == null) {
++                return null;
++            }
++            String[] error = new String[1];
++            loadOrCreate(spec, isAutoload(name), w -> { }, msg -> error[0] = msg);
++            World loaded = Bukkit.getWorld(name);
++            if (loaded == null) {
++                logger.warning("[Lazy] " + t("wm.err.load_failed", name, error[0] == null ? "-" : error[0]));
++                return null;
++            }
++            lazyLoads++;
++            lazyEmptySince.remove(name);
++            double ms = (System.nanoTime() - start) / 1_000_000.0;
++            String who = player == null ? "-" : player.getScoreboardName();
++            logger.info("[Lazy] " + t("lazy.log.loaded", name, t("lazy.reason." + reason), who, String.format(Locale.ROOT, "%.0f", ms)));
++            TachyonConsole.event("lazy", t("lazy.log.loaded", name, t("lazy.reason." + reason), who, String.format(Locale.ROOT, "%.0f", ms)));
++            return ((CraftWorld) loaded).getHandle();
++        } finally {
++            lazyLoading.remove(name.toLowerCase(Locale.ROOT));
++        }
++    }
++
++    /** Name einer Lazy-Welt der Hauptwelt? (&lt;hauptwelt&gt;_nether / &lt;hauptwelt&gt;_the_end) */
++    private boolean isLazyWorld(String name) {
++        List<World> worlds = Bukkit.getWorlds();
++        if (worlds.isEmpty()) {
++            return false;
++        }
++        String main = worlds.get(0).getName();
++        return name.equals(main + "_nether") || name.equals(main + "_the_end");
++    }
++
++    /** Alle 2 s (auch in der Server-Pause): leere Nether/End nach lazy-worlds.unload-after-seconds entladen. */
++    private void checkLazyUnload() {
++        if (!lazyWorldsEnabled || lazyUnloadSeconds <= 0) {
++            return;
++        }
++        long now = System.currentTimeMillis();
++        for (World w : Bukkit.getWorlds()) {
++            String name = w.getName();
++            if (!isLazyWorld(name) || !isReady(w) || (pregen != null && pregen.world.equals(w))) {
++                continue;
++            }
++            if (!w.getPlayers().isEmpty()) {
++                lazyEmptySince.remove(name);
++                continue;
++            }
++            long since = lazyEmptySince.computeIfAbsent(name, k -> now);
++            if (now - since >= lazyUnloadSeconds * 1000L) {
++                lazyEmptySince.remove(name);
++                if (unload(name, true) == null) {
++                    lazyUnloads++;
++                    sleeping.add(name);
++                    logger.info("[Lazy] " + t("lazy.log.unload", name, lazyUnloadSeconds));
++                    TachyonConsole.event("lazy", t("lazy.log.unload", name, lazyUnloadSeconds));
++                }
++            }
 +        }
 +    }
 +
@@ -1882,6 +2831,10 @@ index 000000000..d02380de8
 +        config.addDefault("performance.release-ram-when-empty", true);
 +        config.addDefault("sleep-mode.enabled", true);
 +        config.addDefault("sleep-mode.after-minutes", 15);
++        config.addDefault("lazy-worlds.enabled", true);
++        config.addDefault("lazy-worlds.world-manager-worlds", true);
++        config.addDefault("lazy-worlds.unload-after-seconds", 120);
++        config.addDefault("console.live-panel", true);
 +        config.options().copyDefaults(true);
 +        fastForPlugins = config.getBoolean("world-manager.fast-world-creation-for-plugins");
 +        fastStartup = config.getBoolean("startup.fast-start");
@@ -1896,6 +2849,11 @@ index 000000000..d02380de8
 +                config.getInt("performance.min-simulation-distance"), config.getDouble("performance.mspt-high"), config.getDouble("performance.mspt-low"));
 +        dev.tachyon.perf.MemoryManager.configure(config.getBoolean("performance.release-ram-when-empty"),
 +                config.getBoolean("sleep-mode.enabled"), config.getInt("sleep-mode.after-minutes"));
++        lazyWorldsEnabled = config.getBoolean("lazy-worlds.enabled");
++        lazyManagedWorlds = config.getBoolean("lazy-worlds.world-manager-worlds");
++        dev.tachyon.console.LivePanel.configure(config.getBoolean("console.live-panel"));
++        lazyUnloadSeconds = Math.max(0, config.getInt("lazy-worlds.unload-after-seconds"));
++        config.set("lazy-worlds.unload-when-empty", null); // alte Einstellung (Vorversion)
 +        saveConfig();
 +    }
 +
@@ -1961,12 +2919,26 @@ index 000000000..d02380de8
 +                if (isAutoload(name) && Bukkit.getWorld(name) != null) {
 +                    continue;
 +                }
-+                if (isAutoload(name)) {
++                if (isAutoload(name) && lazyWorldsEnabled && lazyManagedWorlds) {
++                    sleeping.add(name); // Lazy: erst laden, wenn jemand hin will (/wm tp, Join, Plugin-API)
++                } else if (isAutoload(name)) {
 +                    autoloadQueue.add(name);
 +                }
 +            }
 +            if (!autoloadQueue.isEmpty()) {
 +                logger.info("[WorldManager] " + t("wm.log.autoload", autoloadQueue.size()));
++            }
++            if (lazyWorldsEnabled && !Bukkit.getWorlds().isEmpty()) {
++                String main = Bukkit.getWorlds().get(0).getName();
++                if (Bukkit.getAllowNether() && Bukkit.getWorld(main + "_nether") == null) {
++                    sleeping.add(main + "_nether");
++                }
++                if (Bukkit.getAllowEnd() && Bukkit.getWorld(main + "_the_end") == null) {
++                    sleeping.add(main + "_the_end");
++                }
++            }
++            if (!sleeping.isEmpty()) {
++                logger.info("[Lazy] " + t("lazy.log.deferred", sleeping.size(), String.join(", ", sleeping)));
 +            }
 +            // Spawnsuchen fortsetzen, die beim letzten Mal durch einen Stopp unterbrochen wurden
 +            for (String name : config.getStringList("internal.pending-spawn")) {
@@ -1988,6 +2960,12 @@ index 000000000..d02380de8
 +        }
 +        dev.tachyon.perf.DynamicPerformance.tick();
 +        dev.tachyon.perf.MemoryManager.tick();
++        if (liveTicks % 20 == 0) {
++            dev.tachyon.console.LivePanel.sample(false);
++        }
++        if (liveTicks % 40 == 0) {
++            checkLazyUnload();
++        }
 +        if (liveTicks % 200 == 0) {
 +            unloadIdleWorlds();
 +        }
@@ -2618,15 +3596,29 @@ index 000000000..d02380de8
 +        if (stored != null && envArg == null) {
 +            return stored;
 +        }
-+        World.Environment env = World.Environment.NORMAL;
++        World.Environment env;
 +        if (envArg != null) {
 +            switch (envArg.toLowerCase(Locale.ROOT)) {
 +                case "nether" -> env = World.Environment.NETHER;
 +                case "end", "the_end" -> env = World.Environment.THE_END;
 +                default -> env = World.Environment.NORMAL;
 +            }
++        } else {
++            env = environmentFromName(name); // Tachyon: aus dem Namen ableiten (world_nether/world_the_end)
 +        }
 +        return new WorldSpec(name, env, stored != null ? stored.type() : WorldSpec.Type.NORMAL, null, true);
++    }
++
++    /** Tachyon: Umgebung aus dem Weltnamen ableiten, damit /wm load/tp fuer world_nether/world_the_end die richtige Welt erzeugt. */
++    public static World.Environment environmentFromName(String name) {
++        String lower = name.toLowerCase(Locale.ROOT);
++        if (lower.endsWith("_nether")) {
++            return World.Environment.NETHER;
++        }
++        if (lower.endsWith("_the_end")) {
++            return World.Environment.THE_END;
++        }
++        return World.Environment.NORMAL;
 +    }
 +
 +    // ------------------------------------------------------------------ Tachyon-API fuer Plugins
@@ -3322,10 +4314,10 @@ index c2177e77a..e2a728cd0 100644
                  DedicatedServer dedicatedserver1 = new DedicatedServer(optionset, worldLoader.get(), thread, levelstoragesource_levelstorageaccess, packrepository, worldstem, Optional.empty(), dedicatedserversettings, DataFixers.getDataFixer(), services, managementserver, notificationmanager);
  
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 4545f039c..71eb07325 100644
+index 4545f039c..1ada95293 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
-@@ -526,8 +526,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -526,8 +526,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          RegistryAccess.Frozen registryaccess_frozen = this.registries.compositeAccess();
          Registry<LevelStem> dimensions = registryaccess_frozen.lookupOrThrow(Registries.LEVEL_STEM);
@@ -3334,10 +4326,17 @@ index 4545f039c..71eb07325 100644
          for (LevelStem worldDimension : dimensions) {
              ResourceKey<LevelStem> dimensionKey = dimensions.getResourceKey(worldDimension).get();
 +            dev.tachyon.console.TachyonConsole.subProgress(0.76, 0.94, tachyonWorldIndex++, tachyonWorldCount, dev.tachyon.i18n.Lang.t("progress.worlds.load", dimensionKey.identifier().getPath())); // Tachyon
++
++            // Tachyon start - Lazy-Worlds: Nether/End werden erst geladen, wenn jemand sie benutzt (Portal/Teleport/Befehl).
++            if ((dimensionKey == LevelStem.NETHER || dimensionKey == LevelStem.END) && dev.tachyon.world.WorldManager.lazyWorldsEnabled()) {
++                MinecraftServer.LOGGER.info(dev.tachyon.i18n.Lang.t("lazy.log.skip", s + (dimensionKey == LevelStem.NETHER ? "_nether" : "_the_end"))); // Tachyon
++                continue;
++            }
++            // Tachyon end
  
              ServerLevel world;
              int dimension = 0;
-@@ -785,14 +788,27 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -785,14 +795,27 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              levelLoadListener.start(LevelLoadListener.Stage.PREPARE_GLOBAL_SPAWN, 0);
              levelLoadListener.updateFocus(level.dimension(), chunkpos);
              int i = serverchunkcache.getGenerator().getSpawnHeight(level);
@@ -3365,7 +4364,7 @@ index 4545f039c..71eb07325 100644
              int j = 0;
              int k = 0;
              int l = 0;
-@@ -858,6 +874,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -858,6 +881,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              });
          }
  
@@ -3380,7 +4379,7 @@ index 4545f039c..71eb07325 100644
          this.levelLoadListener.start(LevelLoadListener.Stage.LOAD_INITIAL_CHUNKS, chunkloadcounter.totalChunks());
  
          do {
-@@ -957,6 +981,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -957,6 +988,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      // CraftBukkit end
  
      protected void stopServer() {
@@ -3388,7 +4387,7 @@ index 4545f039c..71eb07325 100644
          // CraftBukkit start - prevent double stopping on multiple threads
          synchronized(stopLock) {
              if (hasStopped) return;
-@@ -1354,6 +1379,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1354,6 +1386,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                  MinecraftServer.LOGGER.error("Couldn't load server icon", exception);
                  return Optional.empty();
              }
@@ -3401,7 +4400,7 @@ index 4545f039c..71eb07325 100644
          });
      }
  
-@@ -1396,6 +1427,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1396,6 +1434,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                  }
  
                  this.server.getScheduler().mainThreadHeartbeat(); // CraftBukkit
@@ -3409,7 +4408,7 @@ index 4545f039c..71eb07325 100644
                  this.tickConnection();
                  return;
              }
-@@ -1564,6 +1596,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1564,6 +1603,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          while (!processQueue.isEmpty()) {
              processQueue.remove().run();
          }
@@ -3417,7 +4416,7 @@ index 4545f039c..71eb07325 100644
          SpigotTimings.processQueueTimer.stopTiming(); // Spigot
          // CraftBukkit end
  
-@@ -1710,7 +1743,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1710,7 +1750,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      }
  
      public String getServerModName() {
@@ -3526,6 +4525,20 @@ index bc06a8285..442b251e0 100644
          this.enforceSecureProfile = this.get("enforce-secure-profile", true);
          this.logIPs = this.get("log-ips", true);
          this.pauseWhenEmptySeconds = this.getMutable("pause-when-empty-seconds", 60);
+diff --git a/src/main/java/net/minecraft/server/level/ServerPlayer.java b/src/main/java/net/minecraft/server/level/ServerPlayer.java
+index c4767eeae..384cfc843 100644
+--- a/src/main/java/net/minecraft/server/level/ServerPlayer.java
++++ b/src/main/java/net/minecraft/server/level/ServerPlayer.java
+@@ -1321,6 +1321,9 @@ public class ServerPlayer extends Player {
+         // CraftBukkit end
+         ServerPlayer.RespawnConfig serverplayer_respawnconfig = this.getRespawnConfig();
+         ServerLevel serverlevel = this.server.getLevel(ServerPlayer.RespawnConfig.getDimensionOrDefault(serverplayer_respawnconfig));
++        if (serverlevel == null && serverplayer_respawnconfig != null) { // Tachyon - Lazy-Worlds: Respawn-Anker/Bett in einer nicht geladenen Welt
++            serverlevel = dev.tachyon.world.WorldManager.loadLazyLevel(ServerPlayer.RespawnConfig.getDimensionOrDefault(serverplayer_respawnconfig), "respawn", this);
++        }
+ 
+         if (serverlevel != null && serverplayer_respawnconfig != null) {
+             Optional<ServerPlayer.RespawnPosAngle> optional = findRespawnAndUseSpawnBlock(serverlevel, serverplayer_respawnconfig, consumeSpawnBlock);
 diff --git a/src/main/java/net/minecraft/server/level/TicketType.java b/src/main/java/net/minecraft/server/level/TicketType.java
 index 3302f7c93..83632b83c 100644
 --- a/src/main/java/net/minecraft/server/level/TicketType.java
@@ -3541,6 +4554,63 @@ index 3302f7c93..83632b83c 100644
  
      @Override
      public long timeout() {
+diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
+index d25ba80cc..0571735b3 100644
+--- a/src/main/java/net/minecraft/world/entity/Entity.java
++++ b/src/main/java/net/minecraft/world/entity/Entity.java
+@@ -2699,6 +2699,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+                     bworld = server.getWorld(worldName);
+                 }
+ 
++                // Tachyon start - Lazy-Worlds: Spieler hat sich in einer noch nicht geladenen Welt ausgeloggt -> jetzt laden
++                if (bworld == null) {
++                    net.minecraft.server.level.ServerLevel tachyonLazy = dev.tachyon.world.WorldManager.loadLazyLevelForJoin(input.getStringOr("Dimension", ""), (ServerPlayer) this);
++                    bworld = tachyonLazy == null ? null : tachyonLazy.getWorld();
++                }
++                // Tachyon end
+                 if (bworld == null) {
+                     bworld = ((org.bukkit.craftbukkit.CraftServer) server).getServer().getLevel(Level.OVERWORLD).getWorld();
+                 }
+diff --git a/src/main/java/net/minecraft/world/level/block/EndPortalBlock.java b/src/main/java/net/minecraft/world/level/block/EndPortalBlock.java
+index 088f72e3c..ff6b55115 100644
+--- a/src/main/java/net/minecraft/world/level/block/EndPortalBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/EndPortalBlock.java
+@@ -95,6 +95,11 @@ public class EndPortalBlock extends BaseEntityBlock implements Portal {
+         BlockPos blockpos1 = flag ? leveldata_respawndata.pos() : ServerLevel.END_SPAWN_POINT;
+         ServerLevel serverlevel1 = currentLevel.getServer().getLevel(resourcekey1);
+ 
++        // Tachyon start - Lazy-Worlds: das End wird erst geladen, wenn ein Spieler das Portal benutzt
++        if (serverlevel1 == null && !flag && entity instanceof ServerPlayer) {
++            serverlevel1 = dev.tachyon.world.WorldManager.loadLazyLevel(resourcekey1, "portal", (ServerPlayer) entity);
++        }
++        // Tachyon end
+         if (serverlevel1 == null) {
+             return new TeleportTransition(PlayerTeleportEvent.TeleportCause.END_PORTAL); // CraftBukkit- always fire event in case plugins wish to change it
+         } else {
+diff --git a/src/main/java/net/minecraft/world/level/block/NetherPortalBlock.java b/src/main/java/net/minecraft/world/level/block/NetherPortalBlock.java
+index f16a651f0..eb896a6e7 100644
+--- a/src/main/java/net/minecraft/world/level/block/NetherPortalBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/NetherPortalBlock.java
+@@ -8,6 +8,7 @@ import net.minecraft.core.Direction;
+ import net.minecraft.core.particles.ParticleTypes;
+ import net.minecraft.resources.ResourceKey;
+ import net.minecraft.server.level.ServerLevel;
++import net.minecraft.server.level.ServerPlayer; // Tachyon
+ import net.minecraft.sounds.SoundEvents;
+ import net.minecraft.sounds.SoundSource;
+ import net.minecraft.util.BlockUtil;
+@@ -128,6 +129,11 @@ public class NetherPortalBlock extends Block implements Portal {
+         ResourceKey<Level> resourcekey = currentLevel.getTypeKey() == LevelStem.NETHER ? Level.OVERWORLD : Level.NETHER;
+         ServerLevel serverlevel1 = currentLevel.getServer().getLevel(resourcekey);
+ 
++        // Tachyon start - Lazy-Worlds: der Nether wird erst geladen, wenn ein Spieler das erste Portal benutzt
++        if (serverlevel1 == null && resourcekey == Level.NETHER && entity instanceof ServerPlayer) {
++            serverlevel1 = dev.tachyon.world.WorldManager.loadLazyLevel(resourcekey, "portal", (ServerPlayer) entity);
++        }
++        // Tachyon end
+         if (serverlevel1 == null) {
+             return new TeleportTransition(PlayerTeleportEvent.TeleportCause.NETHER_PORTAL); // always fire event in case plugins wish to change it
+         } else {
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 index e37904285..c7117a3b5 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
@@ -4468,10 +5538,10 @@ index 0ff3f750f..941d3351a 100644
                  <MarkerFilter marker="NETWORK_PACKETS" onMatch="DENY" onMismatch="NEUTRAL" />
 diff --git a/src/main/resources/tachyon/lang/de.properties b/src/main/resources/tachyon/lang/de.properties
 new file mode 100644
-index 000000000..0ed40ceed
+index 000000000..04212dfb2
 --- /dev/null
 +++ b/src/main/resources/tachyon/lang/de.properties
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,242 @@
 +# Tachyon - deutsche Texte
 +console.tagline=Minecraft-Server ohne Lags
 +console.ram=RAM
@@ -4532,7 +5602,7 @@ index 000000000..0ed40ceed
 +wm.log.folder_missing=Ordner fuer Welt '%s' fehlt - uebersprungen.
 +wm.log.resume_spawn=Setze unterbrochene Spawnsuche fuer '%s' fort...
 +wm.log.training_done=AOT-Training abgeschlossen - Server wird beendet, Java schreibt jetzt den Start-Cache...
-+wm.config.header=Tachyon Konfiguration\n\nlanguage: de oder en - Sprache aller Tachyon-Texte\nstartup.fast-start: true = nicht auf die Spawnsuche warten, sie laeuft nach 'Done' im Hintergrund\nworld-manager.fast-world-creation-for-plugins: true = auch Plugin-Welten (z.B. Multiverse) ohne Server-Haenger\nworld-manager.spawn-preload-radius: Chunks um den Spawn, die vor 'bereit' geladen werden\nworld-manager.autoload-interval-ticks: Abstand zwischen zwei Welten beim automatischen Laden\nworld-manager.pregen-parallel-chunks: gleichzeitige Chunks bei /wm pregen (pausiert automatisch bei Lag)\nworlds: wird vom /wm Befehl verwaltet\nworld-manager.unload-idle-minutes: Welten des World-Managers ohne Spieler nach so vielen Minuten auf die SSD auslagern (0 = aus)\nperformance.dynamic-simulation-distance: unter Last die Simulationsdistanz automatisch senken und spaeter wieder anheben\nperformance.min-simulation-distance / mspt-high / mspt-low: Untergrenze und Schwellen (ms pro Tick) der Lastregelung
++wm.config.header=Tachyon Konfiguration\n\nlanguage: de oder en - Sprache aller Tachyon-Texte\nstartup.fast-start: true = nicht auf die Spawnsuche warten, sie laeuft nach 'Done' im Hintergrund\nworld-manager.fast-world-creation-for-plugins: true = auch Plugin-Welten (z.B. Multiverse) ohne Server-Haenger\nworld-manager.spawn-preload-radius: Chunks um den Spawn, die vor 'bereit' geladen werden\nworld-manager.autoload-interval-ticks: Abstand zwischen zwei Welten beim automatischen Laden\nworld-manager.pregen-parallel-chunks: gleichzeitige Chunks bei /wm pregen (pausiert automatisch bei Lag)\nworlds: wird vom /wm Befehl verwaltet\nworld-manager.unload-idle-minutes: Welten des World-Managers ohne Spieler nach so vielen Minuten auf die SSD auslagern (0 = aus)\nlazy-worlds.enabled: true = Nether/End werden erst geladen, wenn jemand sie benutzt (Portal, Join, Respawn, /wm tp)\nlazy-worlds.world-manager-worlds: true = auch /wm-Welten mit autoload erst bei Bedarf laden\nlazy-worlds.unload-after-seconds: leeren Nether/End nach so vielen Sekunden wieder entladen (0 = nie)\nperformance.dynamic-simulation-distance: unter Last die Simulationsdistanz automatisch senken und spaeter wieder anheben\nperformance.min-simulation-distance / mspt-high / mspt-low: Untergrenze und Schwellen (ms pro Tick) der Lastregelung\nconsole.live-panel: true = Live-Panel mit Laufband unten in der Konsole (nur echtes Terminal)
 +sleep-mode.enabled / after-minutes: Server ohne Spieler nach so vielen Minuten schlafen legen (RAM komplett frei), wacht beim Join auf - nur mit Start-Tachyon-Skript
 +performance.release-ram-when-empty: nach 1 min ohne Spieler RAM ans System zurueckgeben
 +
@@ -4677,12 +5747,49 @@ index 000000000..0ed40ceed
 +aot.bg.done=Start-Cache fertig nach %.0f s (%d MB) - der naechste Start dauert nur noch ca. 3 s.
 +aot.bg.failed=Start-Cache konnte nicht erstellt werden (%s) - Tachyon startet trotzdem normal.
 +aot.bg.already=Start-Cache wird bereits im Hintergrund erstellt.
++
++# Lazy-Worlds
++lazy.log.skip=Welt '%s' wird beim Start nicht geladen (Lazy-Worlds) - sie laedt, sobald jemand sie benutzt.
++lazy.log.deferred=%d Welt(en) warten auf den ersten Besucher: %s
++lazy.log.loaded=Welt '%s' bei Bedarf geladen (%s, %s) in %s ms
++lazy.log.unload=Welt '%s' seit %d s leer - entladen (RAM frei). Laedt automatisch neu, wenn jemand sie betritt.
++lazy.reason.portal=Portal
++lazy.reason.join=Join
++lazy.reason.respawn=Respawn
++lazy.reason.command=Befehl
++
++# Konsole: Dashboard + Live-Panel
++dash.ready=BEREIT
++dash.started_in=gestartet in %s s
++dash.slots=SLOTS
++dash.mode=MODUS
++dash.mode.online=online
++dash.mode.offline=offline
++dash.on=an
++dash.off=aus
++dash.start.ok=ok
++dash.start.problems=%d Warnung(en), %d Fehler - logs/latest.log
++dash.worlds=WELTEN
++dash.worlds.count=%d geladen · %d warten
++dash.world.loaded=geladen
++dash.world.lazy=wartet auf ersten Besucher (Lazy)
++dash.plugins.count=%d aktiv · %d fehlgeschlagen
++dash.commands=BEFEHLE
++panel.waiting=sammle Daten...
++panel.paused=PAUSE - niemand online
++panel.players=SPIELER
++panel.worlds=WELTEN
++panel.feed=FEED
++panel.lazy.stats=lazy: %d geladen · %d entladen
++panel.info.uptime=laeuft seit %s
++panel.info.lazy=%d Welt(en) schlafen und laden erst bei Bedarf
++panel.tips=Tipp: /wm list zeigt alle Welten|Tipp: /tps zeigt Leistung, RAM und CPU|Tipp: /wm tp <welt> laedt schlafende Welten automatisch|Tipp: console.live-panel: false in tachyon.yml schaltet dieses Panel ab
 diff --git a/src/main/resources/tachyon/lang/en.properties b/src/main/resources/tachyon/lang/en.properties
 new file mode 100644
-index 000000000..7f4f0fb61
+index 000000000..42e618c6c
 --- /dev/null
 +++ b/src/main/resources/tachyon/lang/en.properties
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,242 @@
 +# Tachyon - English texts
 +console.tagline=Minecraft server without lag
 +console.ram=RAM
@@ -4743,7 +5850,7 @@ index 000000000..7f4f0fb61
 +wm.log.folder_missing=Folder for world '%s' is missing - skipped.
 +wm.log.resume_spawn=Resuming interrupted spawn search for '%s'...
 +wm.log.training_done=AOT training finished - stopping the server, Java now writes the startup cache...
-+wm.config.header=Tachyon configuration\n\nlanguage: de or en - language of all Tachyon texts\nstartup.fast-start: true = don't wait for the spawn search, it runs in the background after 'Done'\nworld-manager.fast-world-creation-for-plugins: true = plugin worlds (e.g. Multiverse) are created without server freezes too\nworld-manager.spawn-preload-radius: chunks around spawn that are loaded before a world is 'ready'\nworld-manager.autoload-interval-ticks: delay between two worlds when loading automatically\nworld-manager.pregen-parallel-chunks: chunks generated at once by /wm pregen (pauses automatically on lag)\nworlds: managed by the /wm command\nworld-manager.unload-idle-minutes: offload world-manager worlds without players to disk after this many minutes (0 = off)\nperformance.dynamic-simulation-distance: lower the simulation distance under load and raise it again later\nperformance.min-simulation-distance / mspt-high / mspt-low: lower limit and thresholds (ms per tick) of the load control
++wm.config.header=Tachyon configuration\n\nlanguage: de or en - language of all Tachyon texts\nstartup.fast-start: true = don't wait for the spawn search, it runs in the background after 'Done'\nworld-manager.fast-world-creation-for-plugins: true = plugin worlds (e.g. Multiverse) are created without server freezes too\nworld-manager.spawn-preload-radius: chunks around spawn that are loaded before a world is 'ready'\nworld-manager.autoload-interval-ticks: delay between two worlds when loading automatically\nworld-manager.pregen-parallel-chunks: chunks generated at once by /wm pregen (pauses automatically on lag)\nworlds: managed by the /wm command\nworld-manager.unload-idle-minutes: offload world-manager worlds without players to disk after this many minutes (0 = off)\nlazy-worlds.enabled: true = Nether/End are only loaded when someone uses them (portal, join, respawn, /wm tp)\nlazy-worlds.world-manager-worlds: true = also load /wm worlds with autoload only on demand\nlazy-worlds.unload-after-seconds: unload an empty Nether/End again after this many seconds (0 = never)\nperformance.dynamic-simulation-distance: lower the simulation distance under load and raise it again later\nperformance.min-simulation-distance / mspt-high / mspt-low: lower limit and thresholds (ms per tick) of the load control\nconsole.live-panel: true = live panel with event ticker at the bottom of the console (real terminals only)
 +sleep-mode.enabled / after-minutes: put the server to sleep after this many minutes without players (frees all RAM), wakes up on join - start script required
 +performance.release-ram-when-empty: return RAM to the system after 1 min without players
 +
@@ -4888,6 +5995,43 @@ index 000000000..7f4f0fb61
 +aot.bg.done=Startup cache ready after %.0f s (%d MB) - the next start takes only about 3 s.
 +aot.bg.failed=Startup cache could not be built (%s) - Tachyon still starts normally.
 +aot.bg.already=Startup cache is already being built in the background.
++
++# Lazy-Worlds
++lazy.log.skip=World '%s' is not loaded at startup (lazy worlds) - it loads as soon as someone uses it.
++lazy.log.deferred=%d world(s) waiting for their first visitor: %s
++lazy.log.loaded=World '%s' loaded on demand (%s, %s) in %s ms
++lazy.log.unload=World '%s' empty for %d s - unloaded (RAM freed). Loads again automatically when someone enters it.
++lazy.reason.portal=portal
++lazy.reason.join=join
++lazy.reason.respawn=respawn
++lazy.reason.command=command
++
++# Konsole: Dashboard + Live-Panel
++dash.ready=READY
++dash.started_in=started in %s s
++dash.slots=SLOTS
++dash.mode=MODE
++dash.mode.online=online
++dash.mode.offline=offline
++dash.on=on
++dash.off=off
++dash.start.ok=ok
++dash.start.problems=%d warning(s), %d error(s) - logs/latest.log
++dash.worlds=WORLDS
++dash.worlds.count=%d loaded · %d waiting
++dash.world.loaded=loaded
++dash.world.lazy=waiting for first visitor (lazy)
++dash.plugins.count=%d active · %d failed
++dash.commands=COMMANDS
++panel.waiting=collecting data...
++panel.paused=PAUSED - nobody online
++panel.players=PLAYERS
++panel.worlds=WORLDS
++panel.feed=FEED
++panel.lazy.stats=lazy: %d loaded · %d unloaded
++panel.info.uptime=up for %s
++panel.info.lazy=%d world(s) asleep, loading only when needed
++panel.tips=Tip: /wm list shows all worlds|Tip: /tps shows performance, RAM and CPU|Tip: /wm tp <world> loads sleeping worlds automatically|Tip: console.live-panel: false in tachyon.yml turns this panel off
 diff --git a/src/main/resources/tachyon/server-icon.png b/src/main/resources/tachyon/server-icon.png
 new file mode 100644
 index 0000000000000000000000000000000000000000..f86e4b5fc16a9980013c06ac72c0baf4156aaf0b
