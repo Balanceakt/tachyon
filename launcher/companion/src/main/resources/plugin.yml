@@ -1,0 +1,17 @@
+name: TachyonLauncher
+version: ${project.version}
+main: dev.tachyon.companion.CompanionPlugin
+author: Tachyon
+description: Befehl /launcher fuer den Tachyon-Launcher (Version umstellen, Updates, Neustart, Welten verdichten)
+api-version: '1.13'
+load: STARTUP
+commands:
+  launcher:
+    description: Tachyon-Launcher - Version, Updates, Neustart, Welten verdichten
+    usage: /launcher help
+    permission: tachyon.launcher
+    aliases: [tlauncher, mcversion]
+permissions:
+  tachyon.launcher:
+    description: /launcher benutzen
+    default: op

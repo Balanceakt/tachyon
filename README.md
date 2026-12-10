@@ -55,6 +55,61 @@ Wie gut kommt Tachyon mit **1, 2 oder 3 CPU-Kernen**, einer **schwachen CPU** un
 
 ---
 
+## 🏢 Für Hoster und kleine Server: der Tachyon-Launcher
+
+Ein Befehl, und der Rest passiert von selbst: **`java -jar tachyon.jar`** (oder `Start-Tachyon.bat` / `start-tachyon.sh`).
+
+| | |
+|---|---|
+| 🎚️ **Jede Version ab 1.8** | 1.8.8, 1.12.2, 1.16.5, 1.20.4, 1.21.11, 26.x … – als **Tachyon** (wo es Patches gibt), **Paper** (offizieller Download) oder **Spigot** (BuildTools) |
+| 🔁 **Version in der Konsole umstellen** | `/launcher set 1.20.4` · `/launcher update` · `/launcher versions` – Welten werden vorher gesichert, Downgrades müssen bestätigt werden |
+| ☕ **Passendes Java automatisch** | 1.8 braucht Java 8, 26.x Java 25 – der Launcher findet es oder lädt Eclipse Temurin selbst herunter |
+| 🛡️ **Absturz- und Hänger-Erkennung** | stürzt der Server ab oder hängt (kein Herzschlag mehr), startet er automatisch neu – mit Schutz vor Absturz-Schleifen. Pregen und Welten machen dort weiter, wo sie aufgehört haben |
+| 👥 **Spieler aller Versionen** | ViaVersion, ViaBackwards und ViaRewind werden passend zur Serverversion installiert und aktuell gehalten |
+| 🗜️ **Welten verdichten** | beim Stoppen oder per `/launcher compress [welt …]` – verlustfrei, die Welt bleibt ganz normal ladbar |
+| 🐳 **Hosting-fertig** | erkennt Pterodactyl/Pelican/Docker, nutzt das RAM-Limit des Panels, farbige Panel-Konsole, Schlafmodus aus. [Egg](hosting/egg-tachyon.json) und [Dockerfile](Dockerfile) liegen bei |
+| ⬆️ **Updates im Hintergrund** | neue Builds werden vorbereitet, während der Server läuft, und sind ab dem nächsten Neustart aktiv |
+
+Der Launcher enthält **keinen Mojang-Code** – Java und die Server-Jar werden auf dem Server selbst geladen bzw. gebaut. Deshalb darf er als fertige Datei im [Release „launcher“](https://github.com/Balanceakt/tachyon/releases/tag/launcher) liegen.
+
+<details>
+<summary><b>Befehle und Einstellungen des Launchers</b></summary>
+
+**Im Spiel / in der Server-Konsole** (Recht `tachyon.launcher`, Standard: OP)
+
+| Befehl | |
+|---|---|
+| `/launcher status` | Version, Java, Abstürze, verfügbare Updates |
+| `/launcher versions [1.20]` | alle Versionen, ★ = Tachyon |
+| `/launcher set <version\|latest> [tachyon\|paper\|spigot] [confirm] [now]` | umstellen – beim nächsten Neustart oder mit `now` sofort |
+| `/launcher update [now]` | auf die neueste Version |
+| `/launcher restart` | sauber neu starten (auch `/restart` funktioniert jetzt wirklich) |
+| `/launcher compress [all\|welt …] [now]` | Welten verdichten (beim nächsten Stopp oder sofort) |
+| `/launcher cancel` | geplante Änderung verwerfen |
+
+**Auf der Kommandozeile:** `java -jar tachyon.jar versions` · `set <version> [software] [--confirm-downgrade]` · `build <version>` · `compress [welt …]` · `status`
+
+**`tachyon-launcher.properties`** (wird beim ersten Start mit Erklärungen angelegt) – jede Einstellung auch als Umgebungsvariable:
+
+| Einstellung | Umgebungsvariable | Standard |
+|---|---|---|
+| `version` | `TACHYON_VERSION` | `latest` |
+| `software` (`auto`/`tachyon`/`paper`/`spigot`) | `TACHYON_SOFTWARE` | `auto` |
+| `ram.min` / `ram.max` | `TACHYON_RAM_MIN` / `TACHYON_RAM_MAX` (Panel: `SERVER_MEMORY`) | `1G` / `4G` |
+| `java` (`auto` oder Pfad) | `TACHYON_JAVA` | `auto` |
+| `restart-on-crash`, `max-crashes`, `crash-window-minutes`, `hang-timeout-seconds` | `TACHYON_RESTART_ON_CRASH` | `true`, 3, 10, 90 |
+| `all-client-versions` | `TACHYON_ALL_CLIENTS` | `true` |
+| `updates` (`auto`/`notify`/`off`) | `TACHYON_UPDATES` | `auto` |
+| `backup-worlds`, `keep-backups` | | `true`, 5 |
+| `compress-on-stop`, `compress-worlds` | `TACHYON_COMPRESS` | `true`, `all` |
+
+EULA ohne Rückfrage (Docker/Panel): `EULA=true`. Hosting-Modus erzwingen: `TACHYON_HOSTING=true`.
+</details>
+
+**Ehrlich zum Verdichten:** Gemessen an 868 MB echter Welten (93 053 Chunks) bringt verlustfreies Verdichten rund **3–4 %** in unter einer Sekunde – jeder Chunk bleibt Byte für Byte gleich. Mehr geht verlustfrei nicht: Das Region-Format polstert jeden Chunk auf 4 KB auf, und das muss so bleiben, damit Minecraft die Datei lesen kann.
+
+---
+
 ## Was Tachyon besser macht
 
 ### 🌍 Welten erstellen ohne Freeze
@@ -104,7 +159,16 @@ if (TachyonAPI.isAvailable()) {
 Dazu: `loadWorld`, `unloadWorld`, `deleteWorld`, `cloneWorld`, `whenReady`, `teleportWhenReady`, `startPregen`, `getManagedWorlds` und das Event **`TachyonWorldReadyEvent`**, sobald eine Welt bereit ist. Zum Kompilieren gegen die API: `build-tachyon` ausführen – es installiert die API (`org.spigotmc:spigot-api:26.3-R0.1-SNAPSHOT` mit Tachyon-Erweiterungen) in dein lokales Maven-Repository.
 
 ### 🗺️ Pregenerator, der sich selbst bremst
-`/wm pregen world 5000` generiert die Welt im Voraus, damit beim Erkunden nichts mehr ruckelt. Der Pregenerator **pausiert automatisch**, sobald ein Tick länger als 50 ms dauert – Spieler haben immer Vorrang.
+`/wm pregen world 5000` generiert die Welt im Voraus, damit beim Erkunden nichts mehr ruckelt.
+- **Spieler gehen vor:** dauert ein Tick länger als 50 ms, wartet der Pregenerator kurz. Ist niemand online, läuft er mit voller Kraft – auch die Server-Pause und der Schlafmodus warten, bis er fertig ist.
+- **Live-Ansicht in der Konsole:** Mini-Karte der Spirale, Fortschritt, Chunks/s, Restzeit – aktualisiert sich laufend.
+- **Übersteht Abstürze:** der Stand wird alle 5 s gesichert. Nach einem Neustart oder Absturz geht es genau dort weiter.
+
+### ⚡ Schneller Join
+Vanilla lädt beim Join erst **7×7 = 49 Chunks**, bevor der Spieler die Welt betritt. Tachyon wartet nur auf **den Chunk, auf dem er steht** – der Rest kommt wie gewohnt über die Sichtweite nach (`world-manager.join-preload-radius`, Vanilla-Wert: 3).
+
+### 🌙 Lazy-Welten
+Nether, End und `/wm`-Welten werden erst geladen, wenn sie jemand braucht (Portal, Join, Respawn, `/wm tp`), und **wenige Sekunden nachdem der letzte Spieler sie verlässt** wieder entladen. Die Hauptwelt bleibt immer geladen.
 
 ### 🚀 Turbo-Start mit Java-AOT-Cache
 `Start-Tachyon.bat` / `start-tachyon.sh` nutzen den **AOT-Cache von Java 25+** (Project Leyden): Java lädt alle Server-Klassen fertig gelinkt aus dem Cache – **bereit in ~2,8 s statt ~7 s**.
@@ -153,7 +217,7 @@ Ist niemand online, gibt Tachyon in zwei Stufen RAM frei – und sagt es dir jew
 
 In der Wächter-Konsole: `wake` weckt sofort, `stop` beendet ganz. `/tps` zeigt, wann der Server einschläft.
 
-**Für Hoster** heißt das: Ein leerer Server kostet praktisch keinen RAM mehr. Auf einer Maschine passen so deutlich mehr Server, weil nur die gerade aktiven Speicher belegen.
+**Für eigene Maschinen** heißt das: Ein leerer Server kostet praktisch keinen RAM mehr. (In Hosting-Panels ist der Schlafmodus standardmäßig aus, weil dort das Panel Start und Stopp steuert.) Auf einer Maschine passen so deutlich mehr Server, weil nur die gerade aktiven Speicher belegen.
 
 > Der Schlafmodus funktioniert nur mit `Start-Tachyon.bat` / `start-tachyon.sh` (die starten den Wächter und wecken den Server). Wird Tachyon anders gestartet, bleibt er wach – nur die RAM-Rückgabe läuft. Brauchst du Plugins, die auch ohne Spieler laufen müssen (z. B. Discord-Bots), schalte ihn mit `sleep-mode.enabled: false` aus.
 
@@ -189,8 +253,17 @@ Tachyon soll nicht mehr versprechen, als es hält:
 
 ## Installation
 
-> **Warum gibt es keine fertige Jar zum Download?**
-> Die Server-Jar enthält den Minecraft-Server-Code von Mojang, und den darf niemand weiterverbreiten. Genau deshalb gibt es bei Spigot BuildTools. Tachyon macht es genauso: Du baust die Jar mit einem Doppelklick selbst – das Ergebnis ist identisch.
+### Schnellstart (empfohlen)
+1. [`Start-Tachyon.bat`](Start-Tachyon.bat) (Windows) oder [`start-tachyon.sh`](start-tachyon.sh) (Linux/macOS) in einen leeren Ordner legen.
+2. Starten. Das Skript lädt den Launcher (`tachyon.jar`), der Launcher lädt Java und baut Tachyon – beim ersten Mal 5–15 Minuten, danach startet er in Sekunden.
+3. Version wählen (optional): in `tachyon-launcher.properties` oder später im Spiel mit `/launcher set <version>`.
+
+**Pterodactyl/Pelican:** [`hosting/egg-tachyon.json`](hosting/egg-tachyon.json) importieren. **Docker:** `docker build -t tachyon . && docker run -it -p 25565:25565 -v ./data:/data -e EULA=true tachyon`
+
+### Manuell bauen
+
+> **Warum gibt es keine fertige Server-Jar zum Download?**
+> Die Server-Jar enthält den Minecraft-Server-Code von Mojang, und den darf niemand weiterverbreiten. Genau deshalb gibt es bei Spigot BuildTools. Tachyon macht es genauso: Der Launcher (oder `build-tachyon`) baut die Jar auf deinem Rechner – das Ergebnis ist identisch.
 
 ### Voraussetzungen
 - **Java 25 oder neuer** (z. B. [Adoptium](https://adoptium.net))
@@ -208,11 +281,11 @@ cd tachyon
 Das Skript lädt BuildTools, baut Spigot 26.3 (Build 4664), spielt die Tachyon-Patches ein und legt `tachyon-26.3.jar` daneben.
 
 ### Starten
-1. `tachyon-26.3.jar` und `Start-Tachyon.bat` (bzw. `start-tachyon.sh`) in deinen Server-Ordner legen.
+1. `tachyon-26.3.jar` und `Start-Tachyon.bat` (bzw. `start-tachyon.sh`) in deinen Server-Ordner legen – der Launcher übernimmt die vorhandene Jar, statt neu zu bauen.
 2. Starten. Tachyon fragt nach der Sprache und nach der Minecraft-EULA – einfach in der Konsole antworten, der Server startet direkt weiter.
 3. Ab dem zweiten Start trainiert Tachyon einmalig den Start-Cache – danach geht's in Sekunden.
 
-Leistung einstellen: oben in `Start-Tachyon.bat` `RAM_MIN`, `RAM_MAX` und `CPU_MAX` anpassen (bei `start-tachyon.sh`: `RAM_MAX=8G CPU_MAX=4 ./start-tachyon.sh`).
+Leistung einstellen: `ram.min`, `ram.max` und `cpu.max` in `tachyon-launcher.properties`.
 
 **Plugins:** Tachyon ist ein Spigot-Fork – Bukkit- und Spigot-Plugins laufen wie gewohnt.
 
@@ -227,6 +300,7 @@ startup:
 world-manager:
   fast-world-creation-for-plugins: false    # true = auch Plugin-Welten (z.B. Multiverse) ohne Hänger
   spawn-preload-radius: 2                   # Chunks um den Spawn, die vor "bereit" geladen werden
+  join-preload-radius: 0                    # Chunks, die beim Join geladen sein müssen (0 = nur der eigene, Vanilla 3 = 49)
   autoload-interval-ticks: 20               # Abstand beim automatischen Laden nach dem Start
   pregen-parallel-chunks: 40                # gleichzeitige Chunks bei /wm pregen
   unload-idle-minutes: 10                   # leere Welten nach X Minuten auf die SSD auslagern (0 = aus)
@@ -236,8 +310,14 @@ performance:
   mspt-high: 40.0                           # ab so vielen ms pro Tick wird gedrosselt
   mspt-low: 25.0                            # darunter geht es wieder hoch
   release-ram-when-empty: true              # nach 1 min ohne Spieler RAM ans System zurückgeben
+lazy-worlds:
+  enabled: true                             # Nether/End erst laden, wenn jemand sie benutzt
+  world-manager-worlds: true                # auch /wm-Welten erst bei Bedarf laden
+  unload-after-seconds: 5                   # leere Welten (nie die Hauptwelt) nach X s entladen (-1 = nie)
+console:
+  live-panel: true                          # Live-Panel unten in der Konsole
 sleep-mode:
-  enabled: true                             # Server ohne Spieler schlafen legen (nur mit Start-Skript)
+  enabled: true                             # Server ohne Spieler schlafen legen (nur mit Launcher; bei Hostern aus)
   after-minutes: 15                         # nach so vielen Minuten ohne Spieler
 ```
 
@@ -260,8 +340,11 @@ Startet beide Server nacheinander in eigenen Testordnern (gleicher Seed, gleiche
 |---|---|
 | `patches/tachyon-server.patch` | Alle Änderungen am Server (World-Manager, Rechte, Sprachen, Konsole, Start, Fixes) |
 | `patches/tachyon-api.patch` | Tachyon-API für Plugins, paralleles Plugin-Laden, Event-Fix |
+| `patches/index.properties` | Welche Minecraft-Versionen Tachyon-Patches haben (liest der Launcher) |
+| `launcher/` | Tachyon-Launcher (`tachyon.jar`, Java 8+) und Begleit-Plugin für `/launcher` |
+| `hosting/egg-tachyon.json`, `Dockerfile` | Pterodactyl/Pelican-Egg und Docker-Image |
 | `build-tachyon.bat` / `.sh` | Baut die Jar lokal |
-| `Start-Tachyon.bat` / `start-tachyon.sh` | Startdateien mit AOT-Cache, G1-Tuning und Schlafmodus |
+| `Start-Tachyon.bat` / `start-tachyon.sh` | Startdateien: laden Java und Launcher bei Bedarf und starten ihn |
 | `benchmark/` | Vergleichs-Benchmark inkl. Mess-Plugin |
 
 ---

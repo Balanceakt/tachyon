@@ -39,10 +39,10 @@ index 000000000..60f72ddb8
 +}
 diff --git a/src/main/java/dev/tachyon/console/LivePanel.java b/src/main/java/dev/tachyon/console/LivePanel.java
 new file mode 100644
-index 000000000..0cf2afbc5
+index 000000000..a8f51d843
 --- /dev/null
 +++ b/src/main/java/dev/tachyon/console/LivePanel.java
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,496 @@
 +package dev.tachyon.console;
 +
 +import static dev.tachyon.console.Tui.CYAN;
@@ -83,7 +83,7 @@ index 000000000..0cf2afbc5
 + * ║ TPS 20.0  MSPT 3.1 ms ▁▂▃▂  RAM ████░░░░ 1.2/4.0 GB  SPIELER 2/20 ║
 + * ║ WELTEN ● world 2  ● world_nether  ○ world_the_end  ○ test          ║
 + * ╠═ FEED ═════════════════════════════════════════════════════════════╣
-+ * ║ ◆ 12:01 ▶ Jonas joined the game ◆ 12:02 ◇ world_nether geladen ... ║  ← Laufband
++ * ║ ◆ 12:01 ▶ Steve joined the game ◆ 12:02 ◇ world_nether geladen ... ║  ← Laufband
 + * ╚════════════════════════════════════════════════════════════════════╝
 + * </pre>
 + *
@@ -110,6 +110,13 @@ index 000000000..0cf2afbc5
 +
 +    private record Event(String time, String category, String text) {
 +    }
++
++    /** Laufender Pregen fuer die grosse Live-Ansicht. */
++    public record PregenView(String world, long done, long total, double rate, String eta, int ring, int radius,
++            int inFlight, int parallel, long pausedTicks, double seconds) {
++    }
++
++    private static volatile PregenView pregenView;
 +
 +    private static volatile boolean enabled = !Boolean.getBoolean("tachyon.noPanel");
 +    private static volatile Snapshot snap;
@@ -224,6 +231,16 @@ index 000000000..0cf2afbc5
 +        }
 +    }
 +
++    /**
++     * Pregen-Fortschritt melden (null = fertig/gestoppt).
++     *
++     * @return true, wenn das Live-Panel die Ansicht zeigt (sonst einfacher Ladebalken)
++     */
++    public static boolean pregen(PregenView view) {
++        pregenView = view;
++        return view == null || active();
++    }
++
 +    // ------------------------------------------------------------------ Zeichnen
 +
 +    static synchronized void start() {
@@ -315,9 +332,15 @@ index 000000000..0cf2afbc5
 +            out.add(Tui.row(width, worlds));
 +        }
 +
-+        // Laufende Ladebalken (Welt laden, Pregen)
++        // Laufende Ladebalken (Welt laden)
 +        for (Line bar : liveBars) {
 +            out.add(Tui.row(width, bar));
++        }
++
++        // Pregen: Mini-Karte + Zahlen
++        PregenView pv = pregenView;
++        if (pv != null) {
++            renderPregen(out, width, inner, pv);
 +        }
 +
 +        // Laufband
@@ -326,6 +349,65 @@ index 000000000..0cf2afbc5
 +        out.add(Tui.row(width, ticker(inner, s)));
 +        out.add(Tui.bottom(width));
 +        return out;
++    }
++
++    private static final int MAP_ROWS = 7;
++
++    /** Karte der Spirale: jedes Feld = ein Ausschnitt des Pregen-Gebiets (█ fertig, ▓ aktiver Ring, · offen). */
++    private static void renderPregen(List<String> out, int width, int inner, PregenView pv) {
++        double f = pv.total() <= 0 ? 0 : pv.done() / (double) pv.total();
++        out.add(Tui.section(width, new Line().add(TITLE, "PREGEN \u00B7 " + pv.world()),
++                new Line().add(VALUE, String.format(Locale.ROOT, "%.1f%%", f * 100))));
++        int cols = MAP_ROWS * 2 + 1; // Felder nebeneinander (je 1 Zeichen), Zeilen sind ~2x so hoch wie breit
++        int half = cols / 2;
++        int halfRows = MAP_ROWS / 2;
++        long dChunks = Math.max(1, (long) Math.ceil(pv.radius() / (double) Math.max(half, 1)));
++        int pulse = (int) ((System.currentTimeMillis() / 300) % 2);
++        List<Line> stats = new ArrayList<>();
++        Line bar = new Line();
++        Tui.bar(bar, f, 26, GOOD);
++        bar.sp(1).add(VALUE, String.format(Locale.ROOT, "%3.0f%%", f * 100));
++        stats.add(bar);
++        stats.add(new Line().add(MUTED, t("panel.pregen.chunks") + " ").add(VALUE, String.format(Locale.GERMANY, "%,d", pv.done()))
++                .add(MUTED, " / " + String.format(Locale.GERMANY, "%,d", pv.total())));
++        stats.add(new Line().add(MUTED, t("panel.pregen.rate") + " ").add(CYAN, String.format(Locale.ROOT, "%.0f", pv.rate())).add(MUTED, " chunks/s")
++                .sp(3).add(MUTED, "ETA ").add(VALUE, pv.eta()));
++        stats.add(new Line().add(MUTED, t("panel.pregen.ring") + " ").add(TEXT, pv.ring() + " / " + pv.radius())
++                .sp(3).add(MUTED, t("panel.pregen.parallel") + " ").add(TEXT, pv.inFlight() + "/" + pv.parallel()));
++        stats.add(new Line().add(MUTED, t("panel.pregen.radius") + " ").add(TEXT, (pv.radius() * 16) + " " + t("panel.pregen.blocks"))
++                .sp(3).add(MUTED, t("panel.pregen.time") + " ").add(TEXT, duration((long) pv.seconds())));
++        if (pv.pausedTicks() > 0) {
++            stats.add(new Line().add(WARN, "\u2016 " + t("panel.pregen.paused", pv.pausedTicks())));
++        } else {
++            stats.add(new Line().add(GOOD, "\u25CF " + t("panel.pregen.running")));
++        }
++        stats.add(new Line().add(DARK, t("panel.pregen.resume_hint")));
++        for (int row = 0; row < MAP_ROWS; row++) {
++            Line l = new Line();
++            for (int col = 0; col < cols; col++) {
++                long cx = (long) (col - half) * dChunks;
++                long cz = (long) (row - halfRows) * dChunks * 2;
++                long dist = Math.max(Math.abs(cx), Math.abs(cz));
++                if (dist > pv.radius()) {
++                    l.add(DARK, " ");
++                } else if (dist + dChunks / 2 < pv.ring()) {
++                    l.add(GOOD, "\u2588");
++                } else if (dist <= pv.ring() + dChunks) {
++                    l.add(pulse == 0 ? CYAN : PURPLE, "\u2593");
++                } else {
++                    l.add(DARK, "\u00B7");
++                }
++            }
++            l.sp(3);
++            if (row < stats.size()) {
++                l.append(stats.get(row));
++            }
++            out.add(Tui.row(width, l));
++        }
++    }
++
++    private static String duration(long s) {
++        return s >= 3600 ? (s / 3600) + "h " + String.format("%02dm", (s % 3600) / 60) : (s / 60) + "m " + String.format("%02ds", s % 60);
 +    }
 +
 +    private static Line spark() {
@@ -459,10 +541,10 @@ index 000000000..0cf2afbc5
 +}
 diff --git a/src/main/java/dev/tachyon/console/TachyonConsole.java b/src/main/java/dev/tachyon/console/TachyonConsole.java
 new file mode 100644
-index 000000000..7f9e29d73
+index 000000000..1560eff9e
 --- /dev/null
 +++ b/src/main/java/dev/tachyon/console/TachyonConsole.java
-@@ -0,0 +1,832 @@
+@@ -0,0 +1,833 @@
 +package dev.tachyon.console;
 +
 +import dev.tachyon.Tachyon;
@@ -513,9 +595,10 @@ index 000000000..7f9e29d73
 +    private static final int[] GRADIENT = {51, 45, 39, 63, 135};
 +
 +    private static final PrintStream OUT = System.out; // vor jeder Umleitung durch Minecraft/Bukkit
-+    private static final boolean COLOR = detectColor();
 +    /** Echtes Terminal: Zeile kann ueberschrieben werden, Unicode/Farben moeglich. */
-+    private static final boolean INTERACTIVE = COLOR;
++    private static final boolean INTERACTIVE = detectColor();
++    /** Farben: echtes Terminal oder Hosting-Panel, das ANSI-Farben darstellen kann (-Dtachyon.forceColor=true). */
++    private static final boolean COLOR = INTERACTIVE || (Boolean.getBoolean("tachyon.forceColor") && !Boolean.getBoolean("tachyon.noColor"));
 +    private static final boolean VERBOSE = Boolean.getBoolean("tachyon.verboseStartup");
 +    private static final String SEP = INTERACTIVE ? "  \u00B7  " : "  |  ";
 +
@@ -968,7 +1051,7 @@ index 000000000..7f9e29d73
 +    /** Nach "Done": Balken auf 100 %, dann Zusammenfassung, was geladen wurde. */
 +    public static void ready(int port) {
 +        progress(1.0, t("progress.ready"));
-+        if (INTERACTIVE && !VERBOSE) {
++        if (COLOR && !VERBOSE) {
 +            try {
 +                readyDashboard(port);
 +                return;
@@ -1992,10 +2075,10 @@ index 000000000..48eadfe7f
 +}
 diff --git a/src/main/java/dev/tachyon/perf/MemoryManager.java b/src/main/java/dev/tachyon/perf/MemoryManager.java
 new file mode 100644
-index 000000000..cd49ea9ce
+index 000000000..9a32caa5a
 --- /dev/null
 +++ b/src/main/java/dev/tachyon/perf/MemoryManager.java
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,283 @@
 +package dev.tachyon.perf;
 +
 +import static dev.tachyon.i18n.Lang.t;
@@ -2032,8 +2115,10 @@ index 000000000..cd49ea9ce
 +
 +    /** Exit-Code fuer "schlafen gehen" - das Startskript startet daraufhin den Waechter. */
 +    public static final int SLEEP_EXIT_CODE = 75;
-+    /** Nur die Tachyon-Startskripte koennen den Server wieder aufwecken - ohne sie schlaeft er nie ein. */
-+    private static final boolean LAUNCHER = Boolean.getBoolean("tachyon.sleepLauncher");
++    /** Exit-Code nach einem Absturz (Crash-Report, Watchdog) - der Tachyon-Launcher startet dann neu. */
++    public static final int CRASH_EXIT_CODE = 70;
++    /** Nur die Tachyon-Startskripte / der Launcher koennen den Server wieder aufwecken - ohne sie schlaeft er nie ein. */
++    private static final boolean LAUNCHER = Boolean.getBoolean("tachyon.sleepLauncher") || System.getProperty("tachyon.launcher") != null;
 +    private static final boolean AOT_TRAINING = Boolean.getBoolean("tachyon.aotTraining");
 +    /** Nur zum Testen: Sekunden statt Minuten bis zum Einschlafen. */
 +    private static final long TEST_SLEEP_SECONDS = Long.getLong("tachyon.sleepAfterSeconds", 0L);
@@ -2071,6 +2156,13 @@ index 000000000..cd49ea9ce
 +                }
 +            }
 +        } catch (Throwable ignored) {
++        }
++    }
++
++    /** Absturz: Exit-Code 70 setzen (sofern nicht schon "schlafen" o.ae. gesetzt ist). */
++    public static void markCrashed() {
++        if (exitCode == 0) {
++            exitCode = CRASH_EXIT_CODE;
 +        }
 +    }
 +
@@ -2429,10 +2521,10 @@ index 000000000..052d7bf9b
 +}
 diff --git a/src/main/java/dev/tachyon/world/WorldManager.java b/src/main/java/dev/tachyon/world/WorldManager.java
 new file mode 100644
-index 000000000..93f60c7a8
+index 000000000..1c13765e7
 --- /dev/null
 +++ b/src/main/java/dev/tachyon/world/WorldManager.java
-@@ -0,0 +1,1320 @@
+@@ -0,0 +1,1456 @@
 +package dev.tachyon.world;
 +
 +import java.io.File;
@@ -2521,6 +2613,8 @@ index 000000000..93f60c7a8
 +    });
 +
 +    private static final boolean AOT_TRAINING = Boolean.getBoolean("tachyon.aotTraining");
++    /** Hosting-Modus: vom Launcher gesetzt, wenn er in einem Container/Panel (Pterodactyl, Pelican, Docker) laeuft. */
++    public static final boolean HOSTING = Boolean.getBoolean("tachyon.hosting");
 +    private boolean started;
 +    private int ticks;
 +    private int trainingTicks;
@@ -2531,6 +2625,8 @@ index 000000000..93f60c7a8
 +    private boolean fastForPlugins;
 +    private boolean fastStartup;
 +    private int preloadRadius;
++    /** Config: world-manager.join-preload-radius - Chunks, die vor dem Betreten geladen sein muessen (Vanilla: 3 = 49 Chunks). */
++    private static volatile int joinPreloadRadius = 0;
 +    private int autoloadInterval;
 +    private int pregenParallel;
 +    private int unloadIdleMinutes;
@@ -2543,8 +2639,8 @@ index 000000000..93f60c7a8
 +    private boolean lazyWorldsEnabled = true;
 +    /** Config: lazy-worlds.world-manager-worlds - auch /wm-Welten mit autoload erst bei Bedarf laden. */
 +    private boolean lazyManagedWorlds = true;
-+    /** Config: lazy-worlds.unload-after-seconds - leere Nether/End nach so vielen Sekunden wieder entladen (0 = nie). */
-+    private int lazyUnloadSeconds = 120;
++    /** Config: lazy-worlds.unload-after-seconds - leere Welten (ausser der Hauptwelt) nach so vielen Sekunden entladen (-1 = nie). */
++    private int lazyUnloadSeconds = 5;
 +    /** Welten, die gerade synchron nachgeladen werden (Schutz gegen Rekursion). */
 +    private final Set<String> lazyLoading = new HashSet<>();
 +    /** Lazy-Welt -> Zeitpunkt, seit dem sie leer ist. */
@@ -2619,7 +2715,10 @@ index 000000000..93f60c7a8
 +        if (++wm.pausedTicks % 20 == 0) {
 +            dev.tachyon.console.LivePanel.sample(true);
 +        }
-+        if (wm.pausedTicks % 40 == 0) {
++        if (wm.pausedTicks % 100 == 0) {
++            wm.heartbeat();
++        }
++        if (wm.pausedTicks % 20 == 0) {
 +            wm.checkLazyUnload();
 +        }
 +        if (wm.pausedTicks % 200 == 0) {
@@ -2785,15 +2884,22 @@ index 000000000..93f60c7a8
 +        return name.equals(main + "_nether") || name.equals(main + "_the_end");
 +    }
 +
-+    /** Alle 2 s (auch in der Server-Pause): leere Nether/End nach lazy-worlds.unload-after-seconds entladen. */
++    /**
++     * Jede Sekunde (auch in der Server-Pause): Welten ohne Spieler nach lazy-worlds.unload-after-seconds entladen.
++     * Betrifft Nether/End und alle /wm-Welten - nie die Hauptwelt und nie fremde Plugin-Welten.
++     * Sie laden automatisch wieder, sobald jemand hin will (Portal, Join, Respawn, /wm tp).
++     */
 +    private void checkLazyUnload() {
-+        if (!lazyWorldsEnabled || lazyUnloadSeconds <= 0) {
++        if (!lazyWorldsEnabled || lazyUnloadSeconds < 0) {
 +            return;
 +        }
 +        long now = System.currentTimeMillis();
-+        for (World w : Bukkit.getWorlds()) {
++        List<World> all = Bukkit.getWorlds();
++        Set<String> managed = managedWorlds();
++        for (int i = 1; i < all.size(); i++) { // 0 = Hauptwelt, bleibt immer
++            World w = all.get(i);
 +            String name = w.getName();
-+            if (!isLazyWorld(name) || !isReady(w) || (pregen != null && pregen.world.equals(w))) {
++            if (!(isLazyWorld(name) || managed.contains(name)) || !isReady(w) || (pregen != null && pregen.world.equals(w))) {
 +                continue;
 +            }
 +            if (!w.getPlayers().isEmpty()) {
@@ -2821,6 +2927,7 @@ index 000000000..93f60c7a8
 +        config.addDefault("startup.fast-start", true);
 +        config.addDefault("world-manager.fast-world-creation-for-plugins", false);
 +        config.addDefault("world-manager.spawn-preload-radius", 2);
++        config.addDefault("world-manager.join-preload-radius", 0);
 +        config.addDefault("world-manager.autoload-interval-ticks", 20);
 +        config.addDefault("world-manager.pregen-parallel-chunks", Math.max(4, Runtime.getRuntime().availableProcessors() * 2));
 +        config.addDefault("world-manager.unload-idle-minutes", 10);
@@ -2829,16 +2936,17 @@ index 000000000..93f60c7a8
 +        config.addDefault("performance.mspt-high", 40.0);
 +        config.addDefault("performance.mspt-low", 25.0);
 +        config.addDefault("performance.release-ram-when-empty", true);
-+        config.addDefault("sleep-mode.enabled", true);
++        config.addDefault("sleep-mode.enabled", !HOSTING); // bei Hostern standardmaessig aus (Panel steuert Start/Stop)
 +        config.addDefault("sleep-mode.after-minutes", 15);
 +        config.addDefault("lazy-worlds.enabled", true);
 +        config.addDefault("lazy-worlds.world-manager-worlds", true);
-+        config.addDefault("lazy-worlds.unload-after-seconds", 120);
++        config.addDefault("lazy-worlds.unload-after-seconds", 5);
 +        config.addDefault("console.live-panel", true);
 +        config.options().copyDefaults(true);
 +        fastForPlugins = config.getBoolean("world-manager.fast-world-creation-for-plugins");
 +        fastStartup = config.getBoolean("startup.fast-start");
 +        preloadRadius = Math.max(0, Math.min(8, config.getInt("world-manager.spawn-preload-radius")));
++        joinPreloadRadius = Math.max(0, Math.min(3, config.getInt("world-manager.join-preload-radius")));
 +        if (Runtime.getRuntime().maxMemory() < 400L * 1024 * 1024) {
 +            preloadRadius = 0; // sehr wenig RAM: nur den Spawn-Chunk vorladen, damit es nicht knapp wird
 +        }
@@ -2852,7 +2960,11 @@ index 000000000..93f60c7a8
 +        lazyWorldsEnabled = config.getBoolean("lazy-worlds.enabled");
 +        lazyManagedWorlds = config.getBoolean("lazy-worlds.world-manager-worlds");
 +        dev.tachyon.console.LivePanel.configure(config.getBoolean("console.live-panel"));
-+        lazyUnloadSeconds = Math.max(0, config.getInt("lazy-worlds.unload-after-seconds"));
++        if (!config.getBoolean("internal.migrated.unload-instant") && config.getInt("lazy-worlds.unload-after-seconds") == 120) {
++            config.set("lazy-worlds.unload-after-seconds", 5); // alte Vorgabe (2 min) -> jetzt fast sofort
++        }
++        config.set("internal.migrated.unload-instant", true);
++        lazyUnloadSeconds = Math.max(-1, config.getInt("lazy-worlds.unload-after-seconds"));
 +        config.set("lazy-worlds.unload-when-empty", null); // alte Einstellung (Vorversion)
 +        saveConfig();
 +    }
@@ -2940,6 +3052,7 @@ index 000000000..93f60c7a8
 +            if (!sleeping.isEmpty()) {
 +                logger.info("[Lazy] " + t("lazy.log.deferred", sleeping.size(), String.join(", ", sleeping)));
 +            }
++            resumePregen(); // Tachyon - Pregen nach Neustart/Absturz fortsetzen
 +            // Spawnsuchen fortsetzen, die beim letzten Mal durch einen Stopp unterbrochen wurden
 +            for (String name : config.getStringList("internal.pending-spawn")) {
 +                World w = Bukkit.getWorld(name);
@@ -2963,7 +3076,10 @@ index 000000000..93f60c7a8
 +        if (liveTicks % 20 == 0) {
 +            dev.tachyon.console.LivePanel.sample(false);
 +        }
-+        if (liveTicks % 40 == 0) {
++        if (liveTicks % 100 == 0) {
++            heartbeat();
++        }
++        if (liveTicks % 20 == 0) {
 +            checkLazyUnload();
 +        }
 +        if (liveTicks % 200 == 0) {
@@ -2987,6 +3103,46 @@ index 000000000..93f60c7a8
 +                            err -> logger.warning("[WorldManager] " + err));
 +                }
 +            }
++        }
++    }
++
++    private static final boolean LAUNCHED = System.getProperty("tachyon.launcher") != null;
++    private static final java.nio.file.Path HEARTBEAT = java.nio.file.Path.of(System.getProperty("bundlerRepoDir", "tachyon-libs"), "heartbeat");
++
++    /**
++     * Herzschlag fuer den Tachyon-Launcher (alle 5 s, auch in der Server-Pause): bleibt er aus, obwohl der
++     * Prozess noch laeuft, haengt der Server - der Launcher beendet ihn dann und startet neu.
++     */
++    private void heartbeat() {
++        if (!LAUNCHED) {
++            return;
++        }
++        io.execute(() -> {
++            try {
++                java.nio.file.Files.writeString(HEARTBEAT, Long.toString(System.currentTimeMillis()));
++            } catch (IOException ignored) {
++                // naechster Versuch in 5 s
++            }
++        });
++    }
++
++    /**
++     * Join: nur so viele Chunks muessen geladen sein, bevor der Spieler die Welt betritt (0 = nur der eigene Chunk,
++     * Vanilla 3 = 7x7 = 49). Der Rest kommt danach ganz normal ueber die Sichtweite nach.
++     */
++    public static int joinPreloadRadius() {
++        return joinPreloadRadius;
++    }
++
++    /** Server stoppt: Launcher soll waehrend des Speicherns nicht auf "Haenger" pruefen. */
++    public static void markStopping() {
++        if (!LAUNCHED) {
++            return;
++        }
++        try {
++            java.nio.file.Files.writeString(HEARTBEAT, "stopping");
++        } catch (IOException ignored) {
++            // egal
 +        }
 +    }
 +
@@ -3064,6 +3220,12 @@ index 000000000..93f60c7a8
 +    }
 +
 +    /** @return true, solange Welten erstellt/geladen werden oder ein Pregen laeuft (dann nicht schlafen gehen) */
++    /** Server nicht pausieren (pause-when-empty), solange ein Pregen laeuft - er soll auch ohne Spieler weitermachen. */
++    public static boolean keepAwake() {
++        WorldManager wm = get();
++        return wm != null && wm.pregen != null;
++    }
++
 +    public boolean isBusy() {
 +        if (pregen != null) {
 +            return true;
@@ -3454,9 +3616,36 @@ index 000000000..93f60c7a8
 +        }
 +        int radius = Math.max(1, radiusBlocks >> 4);
 +        Location c = world.getSpawnLocation();
-+        pregen = new PregenTask(world, new ChunkPos(c.getBlockX() >> 4, c.getBlockZ() >> 4), radius, progress);
++        pregen = new PregenTask(world, new ChunkPos(c.getBlockX() >> 4, c.getBlockZ() >> 4), radius, progress, 0);
 +        logger.info("[WorldManager] " + t("wm.pregen.started.log", world.getName(), radiusBlocks, pregen.total));
++        pregen.save();
 +        return null;
++    }
++
++    /** Nach einem Neustart/Absturz: gespeichertes Pregen an derselben Stelle fortsetzen. */
++    private void resumePregen() {
++        ConfigurationSection s = config.getConfigurationSection("internal.pregen");
++        if (s == null || pregen != null) {
++            return;
++        }
++        String name = s.getString("world");
++        World w = name == null ? null : Bukkit.getWorld(name);
++        if (w == null && name != null && managedWorlds().contains(name) && worldExistsOnDisk(name)) {
++            WorldSpec spec = storedSpec(name);
++            if (spec != null) {
++                loadOrCreate(spec, isAutoload(name), loaded -> resumePregen(), err -> logger.warning("[WorldManager] " + err));
++                return;
++            }
++        }
++        if (w == null) {
++            config.set("internal.pregen", null);
++            saveConfig();
++            return;
++        }
++        long index = s.getLong("index");
++        pregen = new PregenTask(w, new ChunkPos(s.getInt("center-x"), s.getInt("center-z")), Math.max(1, s.getInt("radius")), msg -> { }, index);
++        logger.info("[WorldManager] " + t("wm.pregen.resumed", w.getName(), pregen.done, pregen.total, pregen.done * 100 / pregen.total));
++        TachyonConsole.event("world", t("wm.pregen.resumed", w.getName(), pregen.done, pregen.total, pregen.done * 100 / pregen.total));
 +    }
 +
 +    public String stopPregen() {
@@ -3465,8 +3654,7 @@ index 000000000..93f60c7a8
 +        }
 +        String status = pregen.status();
 +        pregen.cancelled = true;
-+        TachyonConsole.liveDone("pregen");
-+        pregen = null;
++        pregen.finish();
 +        return status;
 +    }
 +
@@ -3491,8 +3679,12 @@ index 000000000..93f60c7a8
 +        int liveTick;
 +        long pausedTicks;
 +        boolean cancelled;
++        /** Anzahl bereits angeforderter Chunks (Position in der Spirale). */
++        long issued;
++        /** Chunks, die in diesem Lauf fertig wurden (fuer die Rate nach einem Fortsetzen). */
++        long doneThisRun;
 +
-+        PregenTask(World world, ChunkPos center, int radius, Consumer<String> progress) {
++        PregenTask(World world, ChunkPos center, int radius, Consumer<String> progress, long resumeIndex) {
 +            this.world = world;
 +            this.level = ((CraftWorld) world).getHandle();
 +            this.center = center;
@@ -3500,6 +3692,43 @@ index 000000000..93f60c7a8
 +            this.total = (long) (radius * 2 + 1) * (radius * 2 + 1);
 +            this.progress = progress;
 +            this.ringPositions = List.of(center);
++            // Fortsetzen: bereits erledigte Positionen der Spirale ueberspringen (nur zaehlen, nichts laden)
++            long skip = Math.max(0, Math.min(total - 1, resumeIndex));
++            for (long i = 0; i < skip && next() != null; i++) {
++                issued++;
++            }
++            this.done = issued;
++        }
++
++        /** Fortschritt in tachyon.yml sichern - etwas zurueckgesetzt, damit nach einem Absturz nichts fehlt. */
++        void save() {
++            config.set("internal.pregen.world", world.getName());
++            config.set("internal.pregen.center-x", center.x());
++            config.set("internal.pregen.center-z", center.z());
++            config.set("internal.pregen.radius", radius);
++            config.set("internal.pregen.index", Math.max(0, issued - inFlight - pregenParallel));
++            saveConfig();
++        }
++
++        /** Beendet (fertig, gestoppt, abgebrochen): Live-Ansicht und gespeicherten Stand entfernen. */
++        void finish() {
++            TachyonConsole.liveDone("pregen");
++            dev.tachyon.console.LivePanel.pregen(null);
++            config.set("internal.pregen", null);
++            saveConfig();
++            pregen = null;
++        }
++
++        private void updateView() {
++            double secs = (System.nanoTime() - startNanos) / 1e9;
++            double rate = secs > 0 ? doneThisRun / secs : 0;
++            long remaining = rate > 0 ? (long) ((total - done) / rate) : -1;
++            String eta = remaining < 0 ? "?" : t("wm.pregen.eta", remaining / 60, remaining % 60);
++            if (dev.tachyon.console.LivePanel.pregen(new dev.tachyon.console.LivePanel.PregenView(world.getName(), done, total, rate, eta,
++                    ring, radius, inFlight, pregenParallel, pausedTicks, secs))) {
++                return; // Live-Panel zeigt die grosse Ansicht
++            }
++            TachyonConsole.live("pregen", done / (double) total, t("live.pregen", world.getName(), String.format(Locale.ROOT, "%.0f", rate), eta), secs);
 +        }
 +
 +        /** Naechster Chunk in Ringen um das Zentrum (ohne riesige Liste im Speicher). */
@@ -3528,20 +3757,18 @@ index 000000000..93f60c7a8
 +            }
 +            if (Bukkit.getWorld(world.getUID()) == null) {
 +                progress.accept(t("wm.pregen.aborted", world.getName()));
-+                TachyonConsole.liveDone("pregen");
-+                pregen = null;
++                finish();
 +                return;
 +            }
 +            if (++liveTick % 5 == 0) {
-+                double secs = (System.nanoTime() - startNanos) / 1e9;
-+                double rate = secs > 0 ? done / secs : 0;
-+                long remaining = rate > 0 ? (long) ((total - done) / rate) : -1;
-+                TachyonConsole.live("pregen", done / (double) total, t("live.pregen", world.getName(), String.format(Locale.ROOT, "%.0f", rate),
-+                        remaining < 0 ? "?" : t("wm.pregen.eta", remaining / 60, remaining % 60)), secs);
++                updateView();
 +            }
-+            if (slowTick) {
++            if (liveTick % 100 == 0) {
++                save(); // alle 5 s - nach Absturz/Neustart geht es hier weiter
++            }
++            if (slowTick && !Bukkit.getOnlinePlayers().isEmpty()) {
 +                pausedTicks++;
-+                return; // Server ist gerade ausgelastet - Spieler gehen vor
++                return; // Server ist gerade ausgelastet - Spieler gehen vor (ohne Spieler: volle Kraft)
 +            }
 +            while (inFlight < pregenParallel) {
 +                ChunkPos pos = next();
@@ -3549,6 +3776,7 @@ index 000000000..93f60c7a8
 +                    break;
 +                }
 +                inFlight++;
++                issued++;
 +                level.getChunkSource().addTicketAndLoadWithRadius(TicketType.TACHYON_PREGEN, pos, 0)
 +                        .whenComplete((r, t) -> mainQueue.add(this::onChunkDone));
 +            }
@@ -3557,6 +3785,7 @@ index 000000000..93f60c7a8
 +        private void onChunkDone() {
 +            inFlight--;
 +            done++;
++            doneThisRun++;
 +            if (cancelled) {
 +                return;
 +            }
@@ -3564,10 +3793,9 @@ index 000000000..93f60c7a8
 +            if (done >= total) {
 +                double secs = (System.nanoTime() - startNanos) / 1e9;
 +                String msg = t("wm.pregen.done", world.getName(), total, secs);
-+                TachyonConsole.liveDone("pregen");
 +                logger.info("[WorldManager] \u2714 " + msg);
 +                progress.accept(msg);
-+                pregen = null;
++                finish();
 +                return;
 +            }
 +            if (percent / 5 != lastReportedPercent / 5) {
@@ -3582,7 +3810,7 @@ index 000000000..93f60c7a8
 +
 +        String status() {
 +            double secs = (System.nanoTime() - startNanos) / 1e9;
-+            double rate = secs > 0 ? done / secs : 0;
++            double rate = secs > 0 ? doneThisRun / secs : 0;
 +            long remaining = rate > 0 ? (long) ((total - done) / rate) : -1;
 +            return t("wm.pregen.status", world.getName(), done, total, done * 100 / total, rate,
 +                    remaining < 0 ? "?" : t("wm.pregen.eta", remaining / 60, remaining % 60),
@@ -4314,7 +4542,7 @@ index c2177e77a..e2a728cd0 100644
                  DedicatedServer dedicatedserver1 = new DedicatedServer(optionset, worldLoader.get(), thread, levelstoragesource_levelstorageaccess, packrepository, worldstem, Optional.empty(), dedicatedserversettings, DataFixers.getDataFixer(), services, managementserver, notificationmanager);
  
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 4545f039c..1ada95293 100644
+index 4545f039c..1b680c631 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -526,8 +526,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
@@ -4379,15 +4607,24 @@ index 4545f039c..1ada95293 100644
          this.levelLoadListener.start(LevelLoadListener.Stage.LOAD_INITIAL_CHUNKS, chunkloadcounter.totalChunks());
  
          do {
-@@ -957,6 +988,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -957,6 +988,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      // CraftBukkit end
  
      protected void stopServer() {
 +        dev.tachyon.console.TachyonConsole.abortStartup(); // Tachyon - Konsole wieder normal, falls waehrend des Starts gestoppt wird
++        dev.tachyon.world.WorldManager.markStopping(); // Tachyon - Launcher: Speichern beim Stoppen ist kein Haenger
          // CraftBukkit start - prevent double stopping on multiple threads
          synchronized(stopLock) {
              if (hasStopped) return;
-@@ -1354,6 +1386,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1176,6 +1209,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 MinecraftServer.LOGGER.error("We were unable to save this crash report to disk.");
+             }
+ 
++            dev.tachyon.perf.MemoryManager.markCrashed(); // Tachyon - Launcher erkennt den Absturz und startet neu
+             this.onServerCrash(crashreport);
+         } finally {
+             try {
+@@ -1354,6 +1388,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                  MinecraftServer.LOGGER.error("Couldn't load server icon", exception);
                  return Optional.empty();
              }
@@ -4400,7 +4637,16 @@ index 4545f039c..1ada95293 100644
          });
      }
  
-@@ -1396,6 +1434,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1383,7 +1423,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         int j = this.pauseWhenEmptySeconds() * 20;
+ 
+         if (j > 0) {
+-            if (this.playerList.getPlayerCount() == 0 && !this.tickRateManager.isSprinting()) {
++            if (this.playerList.getPlayerCount() == 0 && !this.tickRateManager.isSprinting() && !dev.tachyon.world.WorldManager.keepAwake()) { // Tachyon - Pregen laeuft auch ohne Spieler weiter
+                 ++this.emptyTicks;
+             } else {
+                 this.emptyTicks = 0;
+@@ -1396,6 +1436,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                  }
  
                  this.server.getScheduler().mainThreadHeartbeat(); // CraftBukkit
@@ -4408,7 +4654,7 @@ index 4545f039c..1ada95293 100644
                  this.tickConnection();
                  return;
              }
-@@ -1564,6 +1603,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1564,6 +1605,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          while (!processQueue.isEmpty()) {
              processQueue.remove().run();
          }
@@ -4416,7 +4662,7 @@ index 4545f039c..1ada95293 100644
          SpigotTimings.processQueueTimer.stopTiming(); // Spigot
          // CraftBukkit end
  
-@@ -1710,7 +1750,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1710,7 +1752,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      }
  
      public String getServerModName() {
@@ -4554,6 +4800,35 @@ index 3302f7c93..83632b83c 100644
  
      @Override
      public long timeout() {
+diff --git a/src/main/java/net/minecraft/server/network/config/PrepareSpawnTask.java b/src/main/java/net/minecraft/server/network/config/PrepareSpawnTask.java
+index 01cf12024..230d252c8 100644
+--- a/src/main/java/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/src/main/java/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -182,7 +182,7 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                     ChunkPos chunkpos = ChunkPos.containing(BlockPos.containing(vec3));
+ 
+                     this.chunkLoadCounter.track(this.spawnLevel, () -> {
+-                        this.chunkLoadFuture = this.spawnLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.PLAYER_SPAWN, chunkpos, 3);
++                        this.chunkLoadFuture = this.spawnLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.PLAYER_SPAWN, chunkpos, dev.tachyon.world.WorldManager.joinPreloadRadius()); // Tachyon - statt 7x7 nur den eigenen Chunk
+                     });
+                     PrepareSpawnTask.this.loadListener.start(LevelLoadListener.Stage.LOAD_PLAYER_CHUNKS, this.chunkLoadCounter.totalChunks());
+                     PrepareSpawnTask.this.loadListener.updateFocus(this.spawnLevel.dimension(), chunkpos);
+@@ -214,13 +214,13 @@ public class PrepareSpawnTask implements ConfigurationTask {
+         }
+ 
+         public void keepAlive() {
+-            this.spawnLevel.getChunkSource().addTicketWithRadius(TicketType.PLAYER_SPAWN, ChunkPos.containing(BlockPos.containing(this.spawnPosition)), 3);
++            this.spawnLevel.getChunkSource().addTicketWithRadius(TicketType.PLAYER_SPAWN, ChunkPos.containing(BlockPos.containing(this.spawnPosition)), dev.tachyon.world.WorldManager.joinPreloadRadius()); // Tachyon
+         }
+ 
+         public ServerPlayer spawn(Connection connection, CommonListenerCookie cookie) {
+             ChunkPos chunkpos = ChunkPos.containing(BlockPos.containing(this.spawnPosition));
+ 
+-            this.spawnLevel.waitForEntities(chunkpos, 3);
++            this.spawnLevel.waitForEntities(chunkpos, dev.tachyon.world.WorldManager.joinPreloadRadius()); // Tachyon
+             ServerPlayer serverplayer = nameAndId; // CraftBukkit
+ 
+             try (ProblemReporter.ScopedCollector problemreporter_scopedcollector = new ProblemReporter.ScopedCollector(serverplayer.problemPath(), PrepareSpawnTask.LOGGER)) {
 diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
 index d25ba80cc..0571735b3 100644
 --- a/src/main/java/net/minecraft/world/entity/Entity.java
@@ -5260,10 +5535,10 @@ index 000000000..566703116
 +    }
 +}
 diff --git a/src/main/java/org/bukkit/craftbukkit/util/TerminalConsoleWriterThread.java b/src/main/java/org/bukkit/craftbukkit/util/TerminalConsoleWriterThread.java
-index e44f048ff..83027c82e 100644
+index e44f048ff..8c9338b89 100644
 --- a/src/main/java/org/bukkit/craftbukkit/util/TerminalConsoleWriterThread.java
 +++ b/src/main/java/org/bukkit/craftbukkit/util/TerminalConsoleWriterThread.java
-@@ -24,6 +24,12 @@ public class TerminalConsoleWriterThread extends Thread {
+@@ -24,6 +24,13 @@ public class TerminalConsoleWriterThread extends Thread {
      public void run() {
          String message;
  
@@ -5272,11 +5547,12 @@ index e44f048ff..83027c82e 100644
 +        if (Main.useJline && reader != null) {
 +            dev.tachyon.console.TachyonConsole.attachTerminal(reader.getTerminal()); // Tachyon - Live-Balken
 +        }
-+        final boolean color = Main.useJline && reader != null && !reader.getTerminal().getType().startsWith(org.jline.terminal.Terminal.TYPE_DUMB);
++        final boolean color = (Main.useJline && reader != null && !reader.getTerminal().getType().startsWith(org.jline.terminal.Terminal.TYPE_DUMB))
++                || (Boolean.getBoolean("tachyon.forceColor") && !Boolean.getBoolean("tachyon.noColor")); // Tachyon - farbige Hosting-Panels
          // Using name from log4j config in vanilla jar
          while (true) {
              message = LogQueues.getNextLogEvent("TerminalConsole");
-@@ -31,9 +37,18 @@ public class TerminalConsoleWriterThread extends Thread {
+@@ -31,9 +38,18 @@ public class TerminalConsoleWriterThread extends Thread {
                  continue;
              }
  
@@ -5296,6 +5572,19 @@ index e44f048ff..83027c82e 100644
                  } else {
                      output.write(message.getBytes());
                      output.flush();
+diff --git a/src/main/java/org/spigotmc/RestartCommand.java b/src/main/java/org/spigotmc/RestartCommand.java
+index f4121afeb..82efa2d4e 100644
+--- a/src/main/java/org/spigotmc/RestartCommand.java
++++ b/src/main/java/org/spigotmc/RestartCommand.java
+@@ -130,7 +130,7 @@ public class RestartCommand extends Command
+                 {
+                 }
+             }
+-            System.exit( 0 );
++            System.exit( dev.tachyon.perf.MemoryManager.exitCode() ); // Tachyon - 70 nach Absturz/Watchdog
+         } catch ( Exception ex )
+         {
+             ex.printStackTrace();
 diff --git a/src/main/java/org/spigotmc/SpigotConfig.java b/src/main/java/org/spigotmc/SpigotConfig.java
 index 044e2a0d3..cd35ca7b2 100644
 --- a/src/main/java/org/spigotmc/SpigotConfig.java
@@ -5505,6 +5794,18 @@ index f5b6dec1c..c5e7c5000 100644
      private String format(double tps)
      {
          return ( ( tps > 18.0 ) ? ChatColor.GREEN : ( tps > 16.0 ) ? ChatColor.YELLOW : ChatColor.RED ).toString()
+diff --git a/src/main/java/org/spigotmc/WatchdogThread.java b/src/main/java/org/spigotmc/WatchdogThread.java
+index 9a695b80e..eb4cbf135 100644
+--- a/src/main/java/org/spigotmc/WatchdogThread.java
++++ b/src/main/java/org/spigotmc/WatchdogThread.java
+@@ -94,6 +94,7 @@ public class WatchdogThread extends Thread
+                 }
+                 log.log( Level.SEVERE, "------------------------------" );
+ 
++                dev.tachyon.perf.MemoryManager.markCrashed(); // Tachyon - Haenger = Absturz, der Launcher startet neu
+                 if ( restart && !MinecraftServer.getServer().hasStopped() )
+                 {
+                     RestartCommand.restart();
 diff --git a/src/main/resources/log4j2.xml b/src/main/resources/log4j2.xml
 index 0ff3f750f..941d3351a 100644
 --- a/src/main/resources/log4j2.xml
@@ -5538,10 +5839,10 @@ index 0ff3f750f..941d3351a 100644
                  <MarkerFilter marker="NETWORK_PACKETS" onMatch="DENY" onMismatch="NEUTRAL" />
 diff --git a/src/main/resources/tachyon/lang/de.properties b/src/main/resources/tachyon/lang/de.properties
 new file mode 100644
-index 000000000..04212dfb2
+index 000000000..b9479d9c0
 --- /dev/null
 +++ b/src/main/resources/tachyon/lang/de.properties
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,255 @@
 +# Tachyon - deutsche Texte
 +console.tagline=Minecraft-Server ohne Lags
 +console.ram=RAM
@@ -5602,7 +5903,7 @@ index 000000000..04212dfb2
 +wm.log.folder_missing=Ordner fuer Welt '%s' fehlt - uebersprungen.
 +wm.log.resume_spawn=Setze unterbrochene Spawnsuche fuer '%s' fort...
 +wm.log.training_done=AOT-Training abgeschlossen - Server wird beendet, Java schreibt jetzt den Start-Cache...
-+wm.config.header=Tachyon Konfiguration\n\nlanguage: de oder en - Sprache aller Tachyon-Texte\nstartup.fast-start: true = nicht auf die Spawnsuche warten, sie laeuft nach 'Done' im Hintergrund\nworld-manager.fast-world-creation-for-plugins: true = auch Plugin-Welten (z.B. Multiverse) ohne Server-Haenger\nworld-manager.spawn-preload-radius: Chunks um den Spawn, die vor 'bereit' geladen werden\nworld-manager.autoload-interval-ticks: Abstand zwischen zwei Welten beim automatischen Laden\nworld-manager.pregen-parallel-chunks: gleichzeitige Chunks bei /wm pregen (pausiert automatisch bei Lag)\nworlds: wird vom /wm Befehl verwaltet\nworld-manager.unload-idle-minutes: Welten des World-Managers ohne Spieler nach so vielen Minuten auf die SSD auslagern (0 = aus)\nlazy-worlds.enabled: true = Nether/End werden erst geladen, wenn jemand sie benutzt (Portal, Join, Respawn, /wm tp)\nlazy-worlds.world-manager-worlds: true = auch /wm-Welten mit autoload erst bei Bedarf laden\nlazy-worlds.unload-after-seconds: leeren Nether/End nach so vielen Sekunden wieder entladen (0 = nie)\nperformance.dynamic-simulation-distance: unter Last die Simulationsdistanz automatisch senken und spaeter wieder anheben\nperformance.min-simulation-distance / mspt-high / mspt-low: Untergrenze und Schwellen (ms pro Tick) der Lastregelung\nconsole.live-panel: true = Live-Panel mit Laufband unten in der Konsole (nur echtes Terminal)
++wm.config.header=Tachyon Konfiguration\n\nlanguage: de oder en - Sprache aller Tachyon-Texte\nstartup.fast-start: true = nicht auf die Spawnsuche warten, sie laeuft nach 'Done' im Hintergrund\nworld-manager.fast-world-creation-for-plugins: true = auch Plugin-Welten (z.B. Multiverse) ohne Server-Haenger\nworld-manager.spawn-preload-radius: Chunks um den Spawn, die vor 'bereit' geladen werden\nworld-manager.join-preload-radius: Chunks, die beim Join vor dem Betreten geladen sein muessen (0 = nur der eigene Chunk = schnellster Join, Vanilla 3 = 49 Chunks)\nworld-manager.autoload-interval-ticks: Abstand zwischen zwei Welten beim automatischen Laden\nworld-manager.pregen-parallel-chunks: gleichzeitige Chunks bei /wm pregen (pausiert automatisch bei Lag)\nworlds: wird vom /wm Befehl verwaltet\nworld-manager.unload-idle-minutes: Welten des World-Managers ohne Spieler nach so vielen Minuten auf die SSD auslagern (0 = aus)\nlazy-worlds.enabled: true = Nether/End werden erst geladen, wenn jemand sie benutzt (Portal, Join, Respawn, /wm tp)\nlazy-worlds.world-manager-worlds: true = auch /wm-Welten mit autoload erst bei Bedarf laden\nlazy-worlds.unload-after-seconds: leere Welten (Nether/End und /wm-Welten, nie die Hauptwelt) nach so vielen Sekunden entladen (0 = sofort, -1 = nie)\nperformance.dynamic-simulation-distance: unter Last die Simulationsdistanz automatisch senken und spaeter wieder anheben\nperformance.min-simulation-distance / mspt-high / mspt-low: Untergrenze und Schwellen (ms pro Tick) der Lastregelung\nconsole.live-panel: true = Live-Panel mit Laufband unten in der Konsole (nur echtes Terminal)
 +sleep-mode.enabled / after-minutes: Server ohne Spieler nach so vielen Minuten schlafen legen (RAM komplett frei), wacht beim Join auf - nur mit Start-Tachyon-Skript
 +performance.release-ram-when-empty: nach 1 min ohne Spieler RAM ans System zurueckgeben
 +
@@ -5784,12 +6085,25 @@ index 000000000..04212dfb2
 +panel.info.uptime=laeuft seit %s
 +panel.info.lazy=%d Welt(en) schlafen und laden erst bei Bedarf
 +panel.tips=Tipp: /wm list zeigt alle Welten|Tipp: /tps zeigt Leistung, RAM und CPU|Tipp: /wm tp <welt> laedt schlafende Welten automatisch|Tipp: console.live-panel: false in tachyon.yml schaltet dieses Panel ab
++
++# Pregen: Live-Ansicht + Fortsetzen
++wm.pregen.resumed=Pregen von '%s' wird fortgesetzt: %d / %d Chunks (%d%%) - nach Neustart/Absturz geht es dort weiter, wo er aufgehoert hat
++panel.pregen.chunks=CHUNKS
++panel.pregen.rate=TEMPO
++panel.pregen.ring=RING
++panel.pregen.parallel=PARALLEL
++panel.pregen.radius=RADIUS
++panel.pregen.blocks=Bloecke
++panel.pregen.time=ZEIT
++panel.pregen.paused=pausiert %d Ticks (Server ausgelastet - Spieler gehen vor)
++panel.pregen.running=laeuft
++panel.pregen.resume_hint=Stand wird gesichert - nach Absturz geht es weiter
 diff --git a/src/main/resources/tachyon/lang/en.properties b/src/main/resources/tachyon/lang/en.properties
 new file mode 100644
-index 000000000..42e618c6c
+index 000000000..0913caf1f
 --- /dev/null
 +++ b/src/main/resources/tachyon/lang/en.properties
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,255 @@
 +# Tachyon - English texts
 +console.tagline=Minecraft server without lag
 +console.ram=RAM
@@ -5850,7 +6164,7 @@ index 000000000..42e618c6c
 +wm.log.folder_missing=Folder for world '%s' is missing - skipped.
 +wm.log.resume_spawn=Resuming interrupted spawn search for '%s'...
 +wm.log.training_done=AOT training finished - stopping the server, Java now writes the startup cache...
-+wm.config.header=Tachyon configuration\n\nlanguage: de or en - language of all Tachyon texts\nstartup.fast-start: true = don't wait for the spawn search, it runs in the background after 'Done'\nworld-manager.fast-world-creation-for-plugins: true = plugin worlds (e.g. Multiverse) are created without server freezes too\nworld-manager.spawn-preload-radius: chunks around spawn that are loaded before a world is 'ready'\nworld-manager.autoload-interval-ticks: delay between two worlds when loading automatically\nworld-manager.pregen-parallel-chunks: chunks generated at once by /wm pregen (pauses automatically on lag)\nworlds: managed by the /wm command\nworld-manager.unload-idle-minutes: offload world-manager worlds without players to disk after this many minutes (0 = off)\nlazy-worlds.enabled: true = Nether/End are only loaded when someone uses them (portal, join, respawn, /wm tp)\nlazy-worlds.world-manager-worlds: true = also load /wm worlds with autoload only on demand\nlazy-worlds.unload-after-seconds: unload an empty Nether/End again after this many seconds (0 = never)\nperformance.dynamic-simulation-distance: lower the simulation distance under load and raise it again later\nperformance.min-simulation-distance / mspt-high / mspt-low: lower limit and thresholds (ms per tick) of the load control\nconsole.live-panel: true = live panel with event ticker at the bottom of the console (real terminals only)
++wm.config.header=Tachyon configuration\n\nlanguage: de or en - language of all Tachyon texts\nstartup.fast-start: true = don't wait for the spawn search, it runs in the background after 'Done'\nworld-manager.fast-world-creation-for-plugins: true = plugin worlds (e.g. Multiverse) are created without server freezes too\nworld-manager.spawn-preload-radius: chunks around spawn that are loaded before a world is 'ready'\nworld-manager.join-preload-radius: chunks that must be loaded before a joining player enters (0 = only their own chunk = fastest join, vanilla 3 = 49 chunks)\nworld-manager.autoload-interval-ticks: delay between two worlds when loading automatically\nworld-manager.pregen-parallel-chunks: chunks generated at once by /wm pregen (pauses automatically on lag)\nworlds: managed by the /wm command\nworld-manager.unload-idle-minutes: offload world-manager worlds without players to disk after this many minutes (0 = off)\nlazy-worlds.enabled: true = Nether/End are only loaded when someone uses them (portal, join, respawn, /wm tp)\nlazy-worlds.world-manager-worlds: true = also load /wm worlds with autoload only on demand\nlazy-worlds.unload-after-seconds: unload empty worlds (Nether/End and /wm worlds, never the main world) after this many seconds (0 = instantly, -1 = never)\nperformance.dynamic-simulation-distance: lower the simulation distance under load and raise it again later\nperformance.min-simulation-distance / mspt-high / mspt-low: lower limit and thresholds (ms per tick) of the load control\nconsole.live-panel: true = live panel with event ticker at the bottom of the console (real terminals only)
 +sleep-mode.enabled / after-minutes: put the server to sleep after this many minutes without players (frees all RAM), wakes up on join - start script required
 +performance.release-ram-when-empty: return RAM to the system after 1 min without players
 +
@@ -6032,6 +6346,19 @@ index 000000000..42e618c6c
 +panel.info.uptime=up for %s
 +panel.info.lazy=%d world(s) asleep, loading only when needed
 +panel.tips=Tip: /wm list shows all worlds|Tip: /tps shows performance, RAM and CPU|Tip: /wm tp <world> loads sleeping worlds automatically|Tip: console.live-panel: false in tachyon.yml turns this panel off
++
++# Pregen: Live-Ansicht + Fortsetzen
++wm.pregen.resumed=Resuming pregen of '%s': %d / %d chunks (%d%%) - after a restart/crash it continues where it left off
++panel.pregen.chunks=CHUNKS
++panel.pregen.rate=SPEED
++panel.pregen.ring=RING
++panel.pregen.parallel=PARALLEL
++panel.pregen.radius=RADIUS
++panel.pregen.blocks=blocks
++panel.pregen.time=TIME
++panel.pregen.paused=paused %d ticks (server busy - players first)
++panel.pregen.running=running
++panel.pregen.resume_hint=progress is saved - survives crashes
 diff --git a/src/main/resources/tachyon/server-icon.png b/src/main/resources/tachyon/server-icon.png
 new file mode 100644
 index 0000000000000000000000000000000000000000..f86e4b5fc16a9980013c06ac72c0baf4156aaf0b

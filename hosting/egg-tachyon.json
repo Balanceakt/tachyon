@@ -1,0 +1,97 @@
+{
+    "_comment": "Tachyon - performanter Minecraft-Server fuer Hoster. Jede Version ab 1.8, Absturz-Neustart, Welt-Verdichtung.",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-11T00:00:00+00:00",
+    "name": "Tachyon",
+    "author": "Balanceakt@users.noreply.github.com",
+    "description": "Tachyon: schneller, sparsamer Minecraft-Server (Spigot-Fork) mit Launcher. Jede Version ab 1.8 (Tachyon, Paper oder Spigot) per Variable oder /launcher set, passendes Java wird automatisch geladen, Absturz-/Haenger-Erkennung mit Neustart, Spieler aller Versionen (ViaVersion), Welten werden beim Stoppen verdichtet.",
+    "features": [
+        "eula",
+        "java_version",
+        "pid_limit"
+    ],
+    "docker_images": {
+        "Java 21": "ghcr.io/pterodactyl/yolks:java_21",
+        "Java 25": "ghcr.io/pterodactyl/yolks:java_25"
+    },
+    "file_denylist": [],
+    "startup": "java -Xmx128m -XX:+UseSerialGC -jar tachyon.jar",
+    "config": {
+        "files": "{\"server.properties\": {\"parser\": \"properties\", \"find\": {\"server-ip\": \"0.0.0.0\", \"server-port\": \"{{server.build.default.port}}\", \"query.port\": \"{{server.build.default.port}}\"}}}",
+        "startup": "{\"done\": \")! For help, type \"}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Tachyon - Installation (Pterodactyl / Pelican)\napt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null\nmkdir -p /mnt/server && cd /mnt/server\ncurl -fsSL -o tachyon.jar https://github.com/Balanceakt/tachyon/releases/download/launcher/tachyon.jar\necho \"Tachyon-Launcher installiert. Beim ersten Start werden Java und die Server-Version automatisch geladen.\"\n",
+            "container": "ghcr.io/pterodactyl/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Minecraft-Version",
+            "description": "latest = neueste Version mit Tachyon, oder z.B. 1.8.8, 1.12.2, 1.16.5, 1.20.4, 1.21.11, 26.3. Umstellen auch im Spiel: /launcher set <version>",
+            "env_variable": "TACHYON_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:20",
+            "field_type": "text"
+        },
+        {
+            "name": "Software",
+            "description": "auto = Tachyon wo verfuegbar, sonst Paper | tachyon | paper | spigot",
+            "env_variable": "TACHYON_SOFTWARE",
+            "default_value": "auto",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:auto,tachyon,paper,spigot",
+            "field_type": "text"
+        },
+        {
+            "name": "Alle Client-Versionen",
+            "description": "true = Spieler aller Versionen ab 1.8 koennen joinen (ViaVersion/ViaBackwards/ViaRewind automatisch)",
+            "env_variable": "TACHYON_ALL_CLIENTS",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Absturz-Neustart",
+            "description": "true = nach Absturz oder Haenger automatisch neu starten",
+            "env_variable": "TACHYON_RESTART_ON_CRASH",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Welten verdichten",
+            "description": "true = Welten beim Stoppen verlustfrei verdichten (Luecken in Region-Dateien entfernen)",
+            "env_variable": "TACHYON_COMPRESS",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Updates",
+            "description": "auto = neue Builds im Hintergrund vorbereiten, aktiv beim naechsten Neustart | notify | off",
+            "env_variable": "TACHYON_UPDATES",
+            "default_value": "auto",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:auto,notify,off",
+            "field_type": "text"
+        }
+    ]
+}

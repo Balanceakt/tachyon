@@ -19,5 +19,8 @@ eula.txt
 server.properties
 *.yml
 !benchmark/bench-plugin/src/plugin.yml
+!.github/workflows/*.yml
+!launcher/companion/src/main/resources/plugin.yml
 __pycache__/
 *.pyc
+target/

@@ -1,0 +1,29 @@
+name: Launcher bauen
+
+on:
+  push:
+    branches: [main]
+    paths: ['launcher/**', '.github/workflows/launcher.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Bauen (tachyon.jar + Begleit-Plugin)
+        run: mvn -B -q -DskipTests -f launcher/pom.xml package
+      - name: Als Release "launcher" veroeffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view launcher >/dev/null 2>&1 || gh release create launcher --title "Tachyon Launcher" --notes "Immer der neueste Launcher (tachyon.jar). Enthaelt keinen Mojang-Code - Java und Server-Version werden beim Start geladen bzw. gebaut." --latest
+          gh release upload launcher launcher/launcher/target/tachyon.jar --clobber

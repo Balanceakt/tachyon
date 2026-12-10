@@ -1,83 +1,46 @@
 #!/usr/bin/env bash
 # ==========================================================================
-#  Tachyon Server - Startskript fuer Linux / start script for Linux
+#  Tachyon starten (Linux / macOS) / start Tachyon
 #
-#  - AOT-Start-Cache: Start in ca. 3 s. Nach einem Update startet Tachyon sofort
-#    ohne Cache (ca. 7 s) und erstellt ihn im Hintergrund neu
-#  - dynamischer RAM: startet mit RAM_MIN, holt sich bei Bedarf bis RAM_MAX
-#    und gibt freien Speicher im Leerlauf wieder ans System zurueck
-#  - Schlafmodus: ohne Spieler legt sich der Server schlafen (RAM komplett frei)
-#    und wacht auf, sobald jemand joint (tachyon.yml: sleep-mode)
-#  - Sprache, EULA usw. fragt Tachyon beim ersten Start selbst
+#  Startet den Tachyon-Launcher (tachyon.jar). Er erledigt den Rest:
+#   - jede Minecraft-Version ab 1.8 (Tachyon, Paper oder Spigot)
+#   - laedt das passende Java und baut/laedt die Server-Jar selbst
+#   - Absturz-/Haenger-Erkennung mit automatischem Neustart
+#   - Welten beim Stoppen verlustfrei verdichten
+#   - Version umstellen: im Spiel/Konsole  /launcher set 1.20.4
 #
-#  Beispiel: RAM_MAX=8G CPU_MAX=4 ./start-tachyon.sh
+#  Einstellungen: tachyon-launcher.properties (oder Umgebungsvariablen, siehe README)
+#  Fehlt Java oder tachyon.jar, werden sie automatisch heruntergeladen.
 # ==========================================================================
 set -uo pipefail
-
-JAR="${JAR:-tachyon-26.3.jar}"
-RAM_MIN="${RAM_MIN:-1G}"
-RAM_MAX="${RAM_MAX:-4G}"
-CPU_MAX="${CPU_MAX:-0}"          # 0 = alle Kerne
-JAVA="${JAVA:-${JAVA_HOME:+$JAVA_HOME/bin/}java}"   # Java 25 oder neuer
-
 cd "$(dirname "$0")"
-L=de; grep -qx "language: en" tachyon.yml 2>/dev/null && L=en
-msg() { if [[ "$L" == en ]]; then echo "$2"; else echo "$1"; fi; }
+LAUNCHER_URL="https://github.com/Balanceakt/tachyon/releases/download/launcher/tachyon.jar"
 
-FLAGS=(-Xms"$RAM_MIN" -Xmx"$RAM_MAX" -XX:G1PeriodicGCInterval=30000 -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30
-  -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+UnlockExperimentalVMOptions
-  -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M
-  -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4
-  -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90
-  -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem
-  -XX:MaxTenuringThreshold=1 -XX:+UseCompactObjectHeaders
-  --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow)
-[[ "$CPU_MAX" != 0 ]] && FLAGS+=(-XX:ActiveProcessorCount="$CPU_MAX")
-# Schlafmodus: nur mit diesem Skript kann der Server wieder geweckt werden
-SLEEP=(-Dtachyon.sleepLauncher=true)
-# Waechter waehrend des Schlafs: winziges Java ohne JIT, ca. 30-40 MB RAM
-WATCH=(-Xms4m -Xmx16m -XX:+UseSerialGC -Xint -XX:-UsePerfData -Xss256k -XX:MaxMetaspaceSize=24m)
+fetch() { curl -fsSL -o "$2" "$1" 2>/dev/null || wget -qO "$2" "$1"; }
 
-command -v "$JAVA" >/dev/null || { msg "[FEHLER] Java 25+ nicht gefunden." "[ERROR] Java 25+ not found."; exit 1; }
-[[ -f "$JAR" ]] || { msg "[FEHLER] $JAR nicht gefunden." "[ERROR] $JAR not found."; exit 1; }
-
-# Bibliotheken entpacken, wenn die Jar neu/aktualisiert ist
-if [[ ! -f tachyon-libs/tachyon-launch.args || "$JAR" -nt tachyon-libs/tachyon-launch.args ]]; then
-  msg "[INFO] Entpacke Bibliotheken..." "[INFO] Unpacking libraries..."
-  "$JAVA" -Xmx512m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -DbundlerMainClass= -jar "$JAR"
-fi
-if [[ ! -f tachyon-libs/tachyon-launch.args ]]; then
-  exec "$JAVA" "${FLAGS[@]}" -jar "$JAR" nogui
+if [[ ! -f tachyon.jar ]]; then
+  echo "[Tachyon] Lade tachyon.jar ..."
+  fetch "$LAUNCHER_URL" tachyon.jar || { echo "[FEHLER] tachyon.jar konnte nicht geladen werden."; exit 1; }
 fi
 
-# Java im Vordergrund laufen lassen, aber Stop-Signale (Docker, Panels, systemd) sauber weiterreichen
-CHILD=0; STOPPING=0
-trap 'STOPPING=1; [[ $CHILD != 0 ]] && kill -TERM "$CHILD" 2>/dev/null' TERM INT
-run() {
-  "$@" <&0 &
-  CHILD=$!
-  local rc
-  while :; do
-    wait "$CHILD"; rc=$?
-    kill -0 "$CHILD" 2>/dev/null || break
-  done
-  CHILD=0
-  return $rc
-}
+# Java fuer den Launcher (8 oder neuer) - die Server-Version bekommt ihr eigenes, passendes Java
+JAVA="${JAVA:-}"
+[[ -z "$JAVA" && -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]] && JAVA="$JAVA_HOME/bin/java"
+[[ -z "$JAVA" ]] && command -v java >/dev/null && JAVA="$(command -v java)"
+if [[ -z "$JAVA" ]]; then
+  JAVA="$(find tachyon-launcher/java -path '*/bin/java' -type f 2>/dev/null | head -1)"
+fi
+if [[ -z "$JAVA" ]]; then
+  echo "[Tachyon] Kein Java gefunden - lade Java 21 (Eclipse Temurin) ..."
+  case "$(uname -s)" in Darwin) OS=mac ;; *) OS=linux ;; esac
+  [[ -f /etc/alpine-release ]] && OS=alpine-linux
+  case "$(uname -m)" in aarch64|arm64) ARCH=aarch64 ;; *) ARCH=x64 ;; esac
+  mkdir -p tachyon-launcher/java/java-21
+  fetch "https://api.adoptium.net/v3/binary/latest/21/ga/$OS/$ARCH/jdk/hotspot/normal/eclipse" tachyon-launcher/java/java-21.tar.gz \
+    && tar -xzf tachyon-launcher/java/java-21.tar.gz -C tachyon-launcher/java/java-21 && rm -f tachyon-launcher/java/java-21.tar.gz
+  JAVA="$(find tachyon-launcher/java -path '*/bin/java' -type f 2>/dev/null | head -1)"
+  [[ -n "$JAVA" ]] || { echo "[FEHLER] Java konnte nicht geladen werden."; exit 1; }
+fi
 
-while :; do
-  # Start-Cache (AOT) gueltig, solange Jar und JVM-Einstellungen gleich bleiben.
-  # Sonst startet Tachyon sofort ohne Cache und erstellt ihn danach im Hintergrund.
-  AOTSIG="$(stat -c '%s %Y' "$JAR" 2>/dev/null || stat -f '%z %m' "$JAR") ${FLAGS[*]}"
-  if [[ -s tachyon.aot && "$(cat tachyon.aot.sig 2>/dev/null)" == "$AOTSIG" ]]; then
-    run "$JAVA" "${FLAGS[@]}" "${SLEEP[@]}" -XX:AOTCache=tachyon.aot @tachyon-libs/tachyon-launch.args nogui
-  else
-    echo "$AOTSIG" > tachyon-libs/aot.wanted
-    run "$JAVA" "${FLAGS[@]}" "${SLEEP[@]}" -Dtachyon.aotTrain=true @tachyon-libs/tachyon-launch.args nogui
-  fi
-  RC=$?
-  # 75 = Server hat sich schlafen gelegt -> Waechter starten, beim Join wieder hochfahren
-  [[ $RC == 75 && $STOPPING == 0 ]] || exit $RC
-  run "$JAVA" "${WATCH[@]}" -jar "$JAR" --tachyon-sleep
-  [[ $? == 10 && $STOPPING == 0 ]] || exit 0
-done
+# exec: Stop-Signale (Docker, Panels, systemd) gehen direkt an den Launcher, der den Server sauber stoppt
+exec "$JAVA" -Xmx128m -XX:+UseSerialGC -jar tachyon.jar "$@"
